@@ -52,10 +52,10 @@ class Doc:
     def get_state(self, txn: Transaction) -> bytes:
         """Get the current document state."""
 
-    def get_update(self, txn: Transaction, state: bytes) -> bytes:
+    def get_update(self, txn: Transaction, state: bytes, *, detach: bool = False) -> bytes:
         """Get the update from the given state to the current state."""
 
-    def apply_update(self, txn: Transaction, update: bytes) -> None:
+    def apply_update(self, txn: Transaction, update: bytes, *, detach: bool = False) -> None:
         """Apply the update to the document."""
 
     def roots(self, txn: Transaction) -> dict[str, Text | Array | Map]:

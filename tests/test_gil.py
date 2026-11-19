@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import pytest
-from pycrdt import Doc, Map, Text, _pycrdt, get_state, get_update, merge_updates
+from pycrdt import AsyncDoc, Doc, Map, Text, _pycrdt, get_state, get_update, merge_updates
 
 pytestmark = pytest.mark.skipif(
     hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled(),
@@ -50,7 +50,7 @@ def update_of_size(size: int, client_id: int = 1) -> bytes:
     return update
 
 
-def probe_during_call(call, probe=lambda: None, timeout: float = 0.5) -> bool:
+def probe_during_call(call, timeout: float = 0.5) -> bool:
     # Return True if the worker ran while the native call was running.
     # The worker waits behind a locked gate. Unlike thread.start(), releasing the
     # gate does not release the GIL. With periodic switching disabled, the worker
@@ -65,10 +65,7 @@ def probe_during_call(call, probe=lambda: None, timeout: float = 0.5) -> bool:
     def worker():
         ready.set()
         with gate:
-            observed = active
-            if observed:
-                probe()
-            return observed
+            return active
 
     interval = sys.getswitchinterval()
     sys.setswitchinterval(60)
@@ -105,8 +102,8 @@ def test_releases_gil(update, operation):
         # Call the bindings directly so Python transaction setup, commit,
         # callbacks and document destruction cannot satisfy the GIL assertion.
         calls = {
-            "apply": partial(doc._doc.apply_update, txn._txn, update),
-            "encode": partial(doc._doc.get_update, txn._txn, b"\x00"),
+            "apply": partial(doc._doc.apply_update, txn._txn, update, detach=True),
+            "encode": partial(doc._doc.get_update, txn._txn, b"\x00", detach=True),
             "merge": partial(_pycrdt.merge_updates, (update, update)),
             "state": partial(_pycrdt.get_state, update),
             "diff": partial(_pycrdt.get_update, update, b"\x00"),
@@ -124,7 +121,7 @@ def test_releases_gil_from_threshold(operation, size, releases):
     doc = Doc()
     with doc.transaction() as txn:
         calls = {
-            "apply": partial(doc._doc.apply_update, txn._txn, update),
+            "apply": partial(doc._doc.apply_update, txn._txn, update, detach=True),
             "merge": partial(_pycrdt.merge_updates, halves),
             "state": partial(_pycrdt.get_state, update),
             "diff": partial(_pycrdt.get_update, update, b"\x00"),
@@ -167,15 +164,18 @@ def test_encode_releases_gil_from_threshold(entries, up_to_date, releases):
             map0[str(i)] = i
     state = doc.get_state() if up_to_date else b"\x00"
     with doc.transaction() as txn:
-        assert probe_during_call(partial(doc._doc.get_update, txn._txn, state)) is releases
+        call = partial(doc._doc.get_update, txn._txn, state, detach=True)
+        assert probe_during_call(call) is releases
 
 
-def test_error_without_gil(update):
+@pytest.mark.anyio
+async def test_error_without_gil(update):
     # The truncated update is larger than the threshold, so these calls raise from
     # the code that runs without the GIL. The errors are the same as with the GIL.
     truncated = update[:-1]
+    doc = await AsyncDoc.create()
     with pytest.raises(ValueError, match="Cannot decode update"):
-        Doc().apply_update(truncated)
+        await doc.apply_update(truncated)
     with pytest.raises(ValueError, match="Cannot merge updates"):
         merge_updates(truncated, truncated)
     with pytest.raises(ValueError, match="Cannot encode state vector from update"):
@@ -184,47 +184,19 @@ def test_error_without_gil(update):
         get_update(truncated, b"\x00")
 
 
-@pytest.mark.parametrize("operation", ["apply", "encode"])
-def test_second_thread_waits_for_call(update, operation):
+def test_plain_doc_keeps_gil(update):
     doc = Doc()
-    map0 = doc.get("map", type=Map)
-    if operation == "encode":
-        doc.apply_update(update)
-    expected_metadata = doc.client_id, doc.guid
-    calls = 0
+    doc.apply_update(update)
+    assert not probe_during_call(partial(doc.apply_update, update))
+    assert not probe_during_call(doc.get_update)
 
-    with doc.transaction() as txn:
-        raw_txn = txn._txn
-        if operation == "apply":
-            native_call = partial(doc._doc.apply_update, raw_txn, update)
-        else:
-            native_call = partial(doc._doc.get_update, raw_txn, b"\x00")
 
-        def call():
-            nonlocal calls
-            calls += 1
-            native_call()
+@pytest.mark.anyio
+async def test_async_doc_releases_gil(update):
+    doc = await AsyncDoc.create()
 
-        def probe():
-            started = calls
-            assert (doc.client_id, doc.guid) == expected_metadata
-            # These calls use the transaction that the main thread has open. They
-            # wait for the native call to end, as they waited for the GIL when the
-            # native call held it. They then see the whole update.
-            assert len(map0) == 100_000
-            assert map0["99999"] == 99999
-            map0["from worker"] = "ok"
-            assert raw_txn.origin() is None
-            # The native call returns only after this thread has taken the GIL.
-            assert calls == started
-            with pytest.raises(RuntimeError, match="Already in a transaction"):
-                doc._doc.create_transaction()
+    def apply_and_encode(inner):
+        assert probe_during_call(partial(inner.apply_update, update))
+        assert probe_during_call(inner.get_update)
 
-        assert probe_during_call(call, probe), "Worker did not run during the native call"
-        assert raw_txn.origin() is None
-
-    assert len(map0) == 100_001
-    assert map0["from worker"] == "ok"
-    restored = Doc()
-    restored.apply_update(doc.get_update())
-    assert restored.get("map", type=Map)["from worker"] == "ok"
+    await doc.run_sync(apply_and_encode)

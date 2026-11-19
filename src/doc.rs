@@ -124,18 +124,18 @@ impl Doc {
         Py::new(py, restored)
     }
 
-    fn guid(&self) -> String {
+    fn guid(&mut self) -> String {
         self.doc.guid().to_string()
     }
 
-    fn client_id(&self) -> u64 {
+    fn client_id(&mut self) -> u64 {
         self.doc.client_id().get()
     }
 
     fn get_or_insert_text(
-        &self,
+        &mut self,
         py: Python<'_>,
-        txn: &Transaction,
+        txn: &mut Transaction,
         name: &str,
     ) -> PyResult<Py<Text>> {
         let mut _t = txn.transaction()?;
@@ -146,9 +146,9 @@ impl Doc {
     }
 
     fn get_or_insert_array(
-        &self,
+        &mut self,
         py: Python<'_>,
-        txn: &Transaction,
+        txn: &mut Transaction,
         name: &str,
     ) -> PyResult<Py<Array>> {
         let mut _t = txn.transaction()?;
@@ -159,9 +159,9 @@ impl Doc {
     }
 
     fn get_or_insert_map(
-        &self,
+        &mut self,
         py: Python<'_>,
-        txn: &Transaction,
+        txn: &mut Transaction,
         name: &str,
     ) -> PyResult<Py<Map>> {
         let mut _t = txn.transaction()?;
@@ -172,8 +172,8 @@ impl Doc {
     }
 
     fn get_or_insert_xml_fragment(
-        &self,
-        txn: &Transaction,
+        &mut self,
+        txn: &mut Transaction,
         name: &str,
     ) -> PyResult<XmlFragment> {
         let mut _t = txn.transaction()?;
@@ -205,42 +205,62 @@ impl Doc {
         Ok(Python::attach(|py| PyBytes::new(py, &state).into()))
     }
 
-    fn get_update(&self, py: Python<'_>, txn: &Transaction, state: &Bound<'_, PyBytes>) -> PyResult<Py<PyAny>> {
-        let t = txn.transaction()?;
+    #[pyo3(signature = (txn, state, *, detach=false))]
+    fn get_update(
+        &self,
+        py: Python<'_>,
+        txn: &Transaction,
+        state: &Bound<'_, PyBytes>,
+        detach: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let mut guard = txn.transaction()?;
+        let cell = guard.as_mut().unwrap();
         let Ok(state_vector) = StateVector::decode_v1(state.as_bytes()) else {
             return Err(PyValueError::new_err("Cannot decode state"));
         };
-        let cell = t.as_ref().unwrap();
-        // Encoding is pure Rust over the transaction's store: release the GIL so
-        // other Python threads keep running while a large document is encoded.
-        // The transaction (and so the store's write lock) stays held by this thread.
-        // The transaction of an observer callback is read-only and keeps the GIL.
-        let detach = matches!(cell, crate::transaction::Cell::Owned(_))
-            && encode_work(&cell.as_ref().state_vector(), &state_vector) >= ENCODE_DETACH_MIN_WORK;
-        let update = if detach {
-            // The closure gets the `&mut` (TransactionMut is Send, not Sync).
-            t.detach_if(py, true, move |t| t.encode_diff_v1(&state_vector))
-        } else {
-            cell.as_ref().encode_diff_v1(&state_vector)
+        let update = match cell {
+            crate::transaction::Cell::Owned(t)
+                if detach && encode_work(&t.state_vector(), &state_vector) >= ENCODE_DETACH_MIN_WORK =>
+            {
+                // TransactionMut is Send. Move its exclusive borrow into the closure.
+                py.detach(move || t.encode_diff_v1(&state_vector))
+            }
+            _ => cell.as_ref().encode_diff_v1(&state_vector),
         };
         Ok(PyBytes::new(py, &update).into())
     }
 
-    fn apply_update(&self, py: Python<'_>, txn: &Transaction, update: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let bytes: &[u8] = update.as_bytes();
-        let t = txn.transaction()?;
-        // Decoding and integrating an update is pure Rust and fires no callbacks
-        // (observers run at commit): release the GIL for it if the update is large.
-        // `bytes` borrows an immutable `bytes` object kept alive by `update`.
-        t.detach_if(py, bytes.len() >= DETACH_MIN_SIZE, |t| match Update::decode_v1(bytes) {
-            Err(e) => Err(PyValueError::new_err(format!("Cannot decode update: {}", e))),
-            Ok(u) => t
-                .apply_update(u)
-                .map_err(|e| PyRuntimeError::new_err(format!("Cannot apply update: {}", e))),
-        })
+    #[pyo3(signature = (txn, update, *, detach=false))]
+    fn apply_update(
+        &mut self,
+        py: Python<'_>,
+        txn: &mut Transaction,
+        update: &Bound<'_, PyBytes>,
+        detach: bool,
+    ) -> PyResult<()> {
+        let bytes = update.as_bytes();
+        let decode = || {
+            Update::decode_v1(bytes)
+                .map_err(|e| PyValueError::new_err(format!("Cannot decode update: {}", e)))
+        };
+        let apply = |t: &mut TransactionMut<'_>, u| {
+            t.apply_update(u)
+                .map_err(|e| PyRuntimeError::new_err(format!("Cannot apply update: {}", e)))
+        };
+        if detach && bytes.len() >= DETACH_MIN_SIZE {
+            let mut guard = txn.transaction()?;
+            if let crate::transaction::Cell::Owned(t) = guard.as_mut().unwrap() {
+                // AsyncDoc serializes access. Observers run later at commit.
+                return py.detach(move || apply(t, decode()?));
+            }
+        }
+        let u = decode()?;
+        let mut _t = txn.transaction()?;
+        let t = _t.as_mut().unwrap().as_mut();
+        apply(t, u)
     }
 
-    fn roots(&self, py: Python<'_>, txn: &Transaction) -> PyResult<Py<PyAny>> {
+    fn roots(&self, py: Python<'_>, txn: &mut Transaction) -> PyResult<Py<PyAny>> {
         let mut t0 = txn.transaction()?;
         let t1 = t0.as_mut().unwrap();
         let t = t1.as_ref();
@@ -251,7 +271,7 @@ impl Doc {
         Ok(result.into())
     }
 
-    pub fn observe(&self, py: Python<'_>, f: Py<PyAny>) -> PyResult<Py<Subscription>> {
+    pub fn observe(&mut self, py: Python<'_>, f: Py<PyAny>) -> PyResult<Py<Subscription>> {
         let target = self.doc.clone();
         let (sub, callback) = Subscription::new(f, move |key| {
             let _ = target.unobserve_transaction_cleanup(key);
@@ -282,7 +302,7 @@ impl Doc {
         Ok(s)
     }
 
-    pub fn observe_subdocs(&self, py: Python<'_>, f: Py<PyAny>) -> PyResult<Py<Subscription>> {
+    pub fn observe_subdocs(&mut self, py: Python<'_>, f: Py<PyAny>) -> PyResult<Py<Subscription>> {
         let target = self.doc.clone();
         let (sub, callback) = Subscription::new(f, move |key| {
             let _ = target.unobserve_subdocs(key);
