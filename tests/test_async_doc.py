@@ -160,3 +160,25 @@ async def test_updates_cleanup_on_cancellation_and_closed_receiver():
             scope.cancel()
     assert await doc.run_sync(lambda doc: len(doc._subscriptions)) == 0
     assert await doc.run_sync(lambda doc: str(doc["text"])) == "hello"
+
+
+async def test_updates_overflow_ends_only_the_full_stream():
+    doc = await AsyncDoc.create({"text": Text()})
+
+    async with doc.updates(max_buffer_bytes=128) as bounded, doc.updates() as unbounded:
+        async def insert(value):
+            await doc.run_sync(lambda inner: inner["text"].insert(0, value))
+
+        await insert("x" * 70)
+        assert await bounded.receive() == await unbounded.receive()
+        await insert("a" * 70)
+        await insert("b" * 70)
+        await insert("c")
+
+        queued = [update async for update in bounded]
+        assert len(queued) == 1
+        assert queued[0] == await unbounded.receive()
+        assert unbounded.statistics().current_buffer_used == 2
+        assert await doc.run_sync(lambda inner: str(inner["text"])) == "c" + "b" * 70 + "a" * 70 + "x" * 70
+
+    assert await doc.run_sync(lambda inner: len(inner._subscriptions)) == 0

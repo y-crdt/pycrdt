@@ -419,10 +419,17 @@ await doc.apply_update(update)
 Subscribe to update bytes before making changes:
 
 ```py
-async with doc.updates() as updates:
+async with doc.updates(max_buffer_bytes=1024 * 1024) as updates:
     await doc.run_sync(edit, "!")
     update = await updates.receive()
+    # To consume updates continuously, use:
+    # async for update in updates:
 ```
+
+`max_buffer_bytes` limits the total payload size of queued updates. The
+default is unbounded. If an incoming update would exceed the limit, the
+subscription ends after the consumer drains the queued updates. The consumer
+then needs to resynchronize.
 
 Access the underlying `Doc` and its shared types only inside `run_sync` callbacks.
 Large update decodes and encodes release the GIL while the worker processes them.

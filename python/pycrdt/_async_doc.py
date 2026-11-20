@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from functools import partial
@@ -88,21 +89,49 @@ class AsyncDoc:
         await self.run_sync(Doc.apply_update, update)
 
     @asynccontextmanager
-    async def updates(self) -> AsyncIterator[MemoryObjectReceiveStream[bytes]]:
+    async def updates(
+        self, *, max_buffer_bytes: int | None = None
+    ) -> AsyncIterator[MemoryObjectReceiveStream[bytes]]:
         """Subscribe to binary updates using an async context manager.
 
         Updates are copied during the observer callback and delivered on the event
-        loop, so no borrowed events cross threads. The buffer is unbounded: slow
-        consumers accumulate updates without blocking document operations. Context
+        loop, so no borrowed events cross threads. By default the buffer is
+        unbounded. With a finite limit, an update that cannot be enqueued closes
+        the sending end. The consumer receives pending updates, then reaches
+        end of stream and must resynchronize before subscribing again. Context
         exit unsubscribes and closes the stream, including under cancellation.
+
+        Args:
+            max_buffer_bytes: Maximum total size of pending update payloads.
+                None leaves the buffer unbounded.
         """
+        if max_buffer_bytes is not None and max_buffer_bytes <= 0:
+            raise ValueError("max_buffer_bytes must be positive")
+
         send, receive = create_memory_object_stream[bytes](float("inf"))
+        queued_sizes: deque[int] = deque()
+        queued_bytes = 0
 
         def deliver(update: bytes) -> None:
+            nonlocal queued_bytes
+            if max_buffer_bytes is not None:
+                # Sends and receives run on the same loop. Reconcile the sizes
+                # of updates already dequeued before admitting another update.
+                queued_count = send.statistics().current_buffer_used
+                while len(queued_sizes) > queued_count:
+                    queued_bytes -= queued_sizes.popleft()
+                size = len(update)
+                if queued_bytes + size > max_buffer_bytes:
+                    send.close()
+                    return
             try:
                 send.send_nowait(update)
             except (BrokenResourceError, ClosedResourceError):
-                pass
+                return
+            if max_buffer_bytes is not None and send.statistics().current_buffer_used > queued_count:
+                # A direct handoff to a waiting receiver does not use buffer space.
+                queued_sizes.append(size)
+                queued_bytes += size
 
         def observe(event: TransactionEvent) -> None:
             from_thread.run_sync(deliver, event.update)
