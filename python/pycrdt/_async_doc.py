@@ -148,7 +148,10 @@ class AsyncDoc:
                 send.send_nowait(update)
             except (BrokenResourceError, ClosedResourceError):
                 return
-            if max_buffer_bytes is not None and send.statistics().current_buffer_used > queued_count:
+            if (
+                max_buffer_bytes is not None
+                and send.statistics().current_buffer_used > queued_count
+            ):
                 # A direct handoff to a waiting receiver does not use buffer space.
                 queued_sizes.append(size)
                 queued_bytes += size

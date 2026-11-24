@@ -432,4 +432,7 @@ subscription ends after the consumer drains the queued updates. The consumer
 then needs to resynchronize.
 
 Access the underlying `Doc` and its shared types only inside `run_sync` callbacks.
-Large update decodes and encodes release the GIL while the worker processes them.
+`apply_update()` releases the GIL for large updates based on the size in bytes.
+`get_update()` uses CRDT clock units to estimate encoding work. A large string
+stored in a single map entry counts as one clock unit, so a large encoded update
+can still be produced with the GIL held.

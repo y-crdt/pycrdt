@@ -31,20 +31,22 @@ def update() -> bytes:
 def update_of_size(size: int, client_id: int = 1) -> bytes:
     # Small map entries take the longest time per byte to process, so a call on
     # this update does the most work that its size allows.
-    # A string value pads the update to the exact size. From 128 to 16383 bytes,
-    # its length prefix is two bytes, so each padding byte adds one byte to the update.
+    # Split the padding across two strings so each length prefix stays two bytes
+    # (128 to 16383 bytes per string). Each padding byte then adds one update byte.
     def build(padding: int) -> bytes:
         doc = Doc(client_id=client_id)
         map0 = doc.get("map", type=Map)
         with doc.transaction():
             for i in range(size // 20):
                 map0[str(i)] = i
-            map0["padding"] = "x" * padding
+            half, remainder = divmod(padding, 2)
+            map0["padding0"] = "x" * half
+            map0["padding1"] = "x" * (half + remainder)
         return doc.get_update()
 
-    padding = 128
+    padding = 2 * 128
     padding += size - len(build(padding))
-    assert 128 <= padding < 16384, f"Cannot pad an update to {size} bytes"
+    assert 2 * 128 <= padding <= 2 * 16383, f"Cannot pad an update to {size} bytes"
     update = build(padding)
     assert len(update) == size
     return update
