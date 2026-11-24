@@ -1,3 +1,4 @@
+import asyncio
 import threading
 
 import pytest
@@ -127,6 +128,42 @@ async def test_cancel_waiting_operation():
     finally:
         doc._limiter.release()
     assert await doc.get_state() == b"\x00"
+
+
+@pytest.mark.parametrize("anyio_backend", ["asyncio"])
+async def test_asyncio_task_cancel_does_not_abandon_worker():
+    doc = await AsyncDoc.create({"text": Text()})
+    started = Event()
+    release = threading.Event()
+    following_started = threading.Event()
+
+    def edit(doc):
+        with doc.transaction():
+            from_thread.run_sync(started.set)
+            assert release.wait(5)
+            doc["text"] += "done"
+
+    def read(doc):
+        following_started.set()
+        return str(doc["text"])
+
+    first = asyncio.create_task(doc.run_sync(edit))
+    await started.wait()
+    second = asyncio.create_task(doc.run_sync(read))
+    try:
+        first.cancel()
+        await wait_all_tasks_blocked()
+        first.cancel()
+        await wait_all_tasks_blocked()
+        assert not first.done()
+        assert not following_started.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await second == "done"
 
 
 async def test_updates_are_safe_to_consume_and_unsubscribe():

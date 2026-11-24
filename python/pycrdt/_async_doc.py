@@ -12,6 +12,7 @@ from anyio import (
     CapacityLimiter,
     ClosedResourceError,
     create_memory_object_stream,
+    create_task_group,
     from_thread,
     to_thread,
 )
@@ -19,7 +20,7 @@ from anyio.streams.memory import MemoryObjectReceiveStream
 
 from ._base import BaseType
 from ._doc import Doc
-from ._pycrdt import TransactionEvent
+from ._pycrdt import Subscription, TransactionEvent
 
 R = TypeVar("R")
 Args = TypeVarTuple("Args")
@@ -74,7 +75,26 @@ class AsyncDoc:
         rolled back. Once started, a callback finishes before cancellation takes
         effect, keeping subsequent operations serialized.
         """
-        return await to_thread.run_sync(callback, self._doc, *args, limiter=self._limiter)
+        result: R
+        error: BaseException | None = None
+
+        async def run() -> None:
+            nonlocal result, error
+            try:
+                result = await to_thread.run_sync(callback, self._doc, *args, limiter=self._limiter)
+            except BaseException as exc:
+                # Propagate the original exception without a task group wrapper.
+                error = exc
+
+        # A direct asyncio Task.cancel() bypasses AnyIO's worker shield. A task
+        # group translates it into cancel-scope cancellation for the worker's
+        # host task, and waits for that task to finish before exiting.
+        # see: https://github.com/agronholm/anyio/pull/1507
+        async with create_task_group() as group:
+            group.start_soon(run)
+        if error is not None:
+            raise error
+        return result
 
     async def get_state(self) -> bytes:
         """Return the document's state vector."""
@@ -136,11 +156,16 @@ class AsyncDoc:
         def observe(event: TransactionEvent) -> None:
             from_thread.run_sync(deliver, event.update)
 
-        subscription = None
+        subscription: Subscription | None = None
+
+        def subscribe(doc: Doc) -> None:
+            nonlocal subscription
+            # Keep the handle even if the awaiting task is cancelled.
+            subscription = doc.observe(observe)
+
         try:
-            # Shield subscription creation so cancellation cannot lose its handle.
             with CancelScope(shield=True):
-                subscription = await self.run_sync(Doc.observe, observe)
+                await self.run_sync(subscribe)
             yield receive
         finally:
             with CancelScope(shield=True):
