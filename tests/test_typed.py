@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import pytest
-from pycrdt import Array, Doc, Map, TypedArray, TypedDoc, TypedMap
+from pycrdt import Array, Doc, Map, Text, TypedArray, TypedDoc, TypedMap
 
 
 def test_typed_init():
@@ -94,16 +94,54 @@ def test_typed():
 
     my_other_doc = Doc()
     my_other_doc.apply_update(update)
-    my_map = my_other_doc.get("my_typed_map", type=Map)
-    assert my_map.to_py() == {
-        "key0": "foo",
-        "key1": 123.0,
-        "key2": {"k0": False},
-        "key3": [1.0, 2.0, 3.0],
-        "key4": "bar",
-    }
-    my_array = my_other_doc.get("my_array", type=Array[bool])
-    assert my_array.to_py() == [False, True]
+    replica = MyTypedDoc(my_other_doc)
+    my_map = replica.my_typed_map
+    assert my_map.key0 == "foo"
+    assert my_map.key1 == 123
+    assert my_map.key2.k0 is False
+    assert my_map.key3.to_py() == [1, 2, 3]
+    my_map.key3.append(4)
+    assert replica.my_typed_map.key3.to_py() == [1, 2, 3, 4]
+    assert my_map.key4 == "bar"
+    assert [replica.my_array[i] for i in range(len(replica.my_array))] == [False, True]
+
+
+def test_typed_array_nested_map():
+    class NestedArray(TypedArray[MyTypedMap0]):
+        type: MyTypedMap0
+
+    doc = Doc()
+    array = NestedArray(doc.get("items", type=Array))
+    array.append(MyTypedMap0())
+    array[0].k0 = True
+    assert array[0].k0 is True
+
+
+class NestedArrays(TypedArray[Array[int]]):
+    type: Array[int]
+
+
+class NestedViews(TypedMap):
+    arrays: NestedArrays
+    mapping: Map
+    text: Text
+
+
+def test_typed_nested_node_views():
+    doc = Doc({"root": Map()})
+    root = NestedViews(doc.get("root", type=Map))
+    root.arrays = NestedArrays()
+    root.mapping = Map()
+    root.text = Text()
+
+    root.arrays.append(Array([1]))
+    root.arrays[0].append(2)
+    root.mapping["key"] = "value"
+    root.text.insert(0, "hello")
+
+    assert root.arrays[0].to_py() == [1, 2]
+    assert root.mapping["key"] == "value"
+    assert str(root.text) == "hello"
 
 
 def test_typed_missing_key():
