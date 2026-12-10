@@ -45,6 +45,8 @@ class Doc(BaseDoc, Generic[T]):
     document.
     """
 
+    _detach_updates = False
+
     def __init__(
         self,
         init: dict[str, T] = {},
@@ -186,7 +188,7 @@ class Doc(BaseDoc, Generic[T]):
             state = b"\x00"
         with self.transaction() as txn:
             assert txn._txn is not None
-            return self._doc.get_update(txn._txn, state)
+            return self._doc.get_update(txn._txn, state, detach=self._detach_updates)
 
     def apply_update(self, update: bytes) -> None:
         """
@@ -195,6 +197,7 @@ class Doc(BaseDoc, Generic[T]):
         """
         if self._Model is not None:
             twin_doc = cast(Doc, self._twin_doc)
+            twin_doc._detach_updates = self._detach_updates
             twin_doc.apply_update(update)
             d = {k: twin_doc[k].to_py() for k in self._Model.model_fields}
             try:
@@ -205,7 +208,7 @@ class Doc(BaseDoc, Generic[T]):
         with self.transaction() as txn:
             forbid_read_transaction(txn)
             assert txn._txn is not None
-            self._doc.apply_update(txn._txn, update)
+            self._doc.apply_update(txn._txn, update, detach=self._detach_updates)
 
     @staticmethod
     def from_snapshot(snapshot: "Snapshot", doc: "Doc") -> "Doc":
