@@ -199,6 +199,14 @@ async def test_updates_cleanup_on_cancellation_and_closed_receiver():
     assert await doc.run_sync(lambda doc: str(doc["text"])) == "hello"
 
 
+@pytest.mark.parametrize("max_buffer_bytes", [0, -1])
+async def test_updates_rejects_nonpositive_buffer_limit(max_buffer_bytes):
+    doc = AsyncDoc(Doc())
+
+    with pytest.raises(ValueError, match="max_buffer_bytes must be positive"):
+        await doc.updates(max_buffer_bytes=max_buffer_bytes).__aenter__()
+
+
 async def test_updates_overflow_ends_only_the_full_stream():
     doc = await AsyncDoc.create({"text": Text()})
 
