@@ -205,7 +205,7 @@ async def test_updates_rejects_nonpositive_buffer_limit(max_buffer_bytes):
 
     with pytest.raises(ValueError, match="max_buffer_bytes must be positive"):
         async with doc.updates(max_buffer_bytes=max_buffer_bytes):
-            pass
+            pass  # pragma: nocover
 
 
 async def test_updates_overflow_ends_only_the_full_stream():
