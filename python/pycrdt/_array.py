@@ -9,13 +9,12 @@ from ._base import (
     Sequence,
     Typed,
     base_types,
-    check_values,
+    copy_item,
     event_types,
 )
 from ._pycrdt import Array as _Array
 from ._pycrdt import ArrayEvent as _ArrayEvent
 from ._pycrdt import Subscription
-from ._transaction import ReadTransaction
 
 if TYPE_CHECKING:
     from ._doc import Doc
@@ -45,9 +44,16 @@ class Array(Sequence, Generic[T]):
         array1 = Array(["foo", 3, array0])
         ```
 
+        The items are copied, so changing the given list afterwards has no effect.
+
         Args:
             init: The list from which to initialize the array.
+
+        Raises:
+            TypeError: An item is not supported.
         """
+        if _integrated is None and init is not None:
+            init = [copy_item(value) for value in init]
         super().__init__(
             init=init,
             _doc=_doc,
@@ -60,15 +66,6 @@ class Array(Sequence, Generic[T]):
         with self.doc.transaction():
             for i, v in enumerate(value):
                 self._set(i, v)
-
-    def _check_prelim(self, seen: set[int]) -> bool:
-        if self._prelim is None:
-            return True
-        # other iterables may not be iterated over twice in the same way
-        if id(self) in seen or not isinstance(self._prelim, (list, tuple)):
-            return False
-        seen.add(id(self))
-        return check_values(self._prelim, seen)
 
     def _set(self, index: int, value: T) -> None:
         with self.doc.transaction() as txn:
@@ -115,7 +112,7 @@ class Array(Sequence, Generic[T]):
 
     def extend(self, value: list[T]) -> None:
         """
-        Extends the array with a list of items.
+        Extends the array with a list of items. If an item cannot be inserted, none is.
 
         Args:
             value: The items that will extend the array.
@@ -232,11 +229,12 @@ class Array(Sequence, Generic[T]):
                     raise RuntimeError("Start and stop must be equal")
                 if key.start > len(self) or key.start < 0:
                     raise RuntimeError("Index out of range")
-                # check all the items first, so that none is inserted if one cannot be,
-                # except in a read-only transaction, where nothing can be inserted
-                if isinstance(value, (list, tuple)) and not isinstance(txn, ReadTransaction):
-                    check_values(value, first_is_atomic=True)
-                for i, v in enumerate(value):
+                values = list(value)
+                if values:
+                    # a read-only transaction fails whether the items are supported or not
+                    self._forbid_read_transaction(txn)
+                # copy all the items first, so that none is inserted if one cannot be
+                for i, v in enumerate([copy_item(v) for v in values]):
                     self._set(i + key.start, v)
             else:
                 raise RuntimeError("Index must be of type integer")

@@ -8,7 +8,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    Iterable,
     Literal,
     Type,
     Union,
@@ -25,10 +24,9 @@ from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from ._pycrdt import Doc as _Doc
-from ._pycrdt import SubdocChanges, Subscription
+from ._pycrdt import SubdocChanges, Subscription, copy_value
 from ._pycrdt import Transaction as _Transaction
 from ._pycrdt import check_str as check_str
-from ._pycrdt import check_value as _check_value
 from ._sticky_index import Assoc, StickyIndex
 from ._transaction import ReadTransaction, Transaction
 
@@ -45,33 +43,15 @@ def forbid_read_transaction(txn: Transaction):
         raise RuntimeError("Read-only transaction cannot be used to modify document structure")
 
 
-def check_values(
-    values: Iterable[Any], seen: set[int] | None = None, first_is_atomic: bool = False
-) -> bool:
+def copy_item(value: Any) -> Any:
     """
-    Raises the error that inserting the values in this order would raise, before anything is
-    inserted. Returns False if the insertion of a value cannot be checked, in which case the
-    next values are not checked either, so that the same error is raised as when inserting them.
-    If `first_is_atomic` is True, nothing is inserted if the first value is a primitive one
-    that cannot be inserted, so it doesn't need to be checked.
+    Returns a copy of a plain item, raising the error that inserting it would raise, so that
+    it is checked before anything is inserted and cannot be changed afterwards.
     """
-    if seen is None:
-        seen = set()
-    for index, value in enumerate(values):
-        if index == 0 and first_is_atomic and not isinstance(value, (BaseType, BaseDoc)):
-            continue
-        if not check_value(value, seen):
-            return False
-    return True
-
-
-def check_value(value: Any, seen: set[int]) -> bool:
-    if isinstance(value, BaseType):
-        return value._check_prelim(seen)
-    if isinstance(value, BaseDoc):
-        return False
-    _check_value(value)
-    return True
+    if isinstance(value, (BaseType, BaseDoc)):
+        # shared types are checked when they are created, and documents are inserted as is
+        return value
+    return copy_value(value)
 
 
 class BaseDoc:
@@ -248,10 +228,6 @@ class BaseType(ABC):
 
     @abstractmethod
     def _init(self, value: Any | None) -> None: ...
-
-    def _check_prelim(self, seen: set[int]) -> bool:
-        # see check_values(), the preliminary values of these types are not checked
-        return False
 
     def _forbid_read_transaction(self, txn: Transaction):
         forbid_read_transaction(txn)

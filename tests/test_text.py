@@ -107,6 +107,14 @@ def test_prelim():
     assert text.to_py() == hello
 
 
+@pytest.mark.parametrize(
+    "value,exception", [(1, TypeError), ("\ud800", UnicodeEncodeError)], ids=["int", "surrogate"]
+)
+def test_init_unsupported_value(value, exception):
+    with pytest.raises(exception):
+        Text(value)
+
+
 def test_slice():
     doc = Doc()
     doc["text"] = text = Text(hello)

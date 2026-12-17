@@ -282,11 +282,36 @@ pub fn py_to_any<'py>(value: &Bound<'py, PyAny>) -> PyResult<Any> {
     }
 }
 
-/// Raise the error that converting the value with [`py_to_any`] would raise, so that values
-/// can be checked before anything is inserted.
+/// Copy the value, raising the error that converting it with [`py_to_any`] would raise, so that
+/// a preliminary value is checked once and cannot be changed afterwards.
 #[pyfunction]
-pub fn check_value(value: &Bound<'_, PyAny>) -> PyResult<()> {
-    py_to_any(value).map(|_| ())
+pub fn copy_value<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = value.py();
+    if let Ok(v) = value.cast::<PyByteArray>() {
+        Ok(PyByteArray::new(py, &v.to_vec()).into_any())
+    } else if let Ok(v) = value.cast::<PyList>() {
+        let items = v.iter().map(|i| copy_value(&i)).collect::<PyResult<Vec<_>>>()?;
+        Ok(PyList::new(py, items)?.into_any())
+    } else if let Ok(v) = value.cast::<PyTuple>() {
+        let items = v.iter().map(|i| copy_value(&i)).collect::<PyResult<Vec<_>>>()?;
+        Ok(PyTuple::new(py, items)?.into_any())
+    } else if let Ok(v) = value.cast::<PyDict>() {
+        let mut entries = Vec::new();
+        for (k, v) in v.iter() {
+            k.cast::<PyString>()?.to_str()?;
+            entries.push((k, copy_value(&v)?));
+        }
+        // set the entries after iterating, since hashing the keys can run Python code
+        let items = PyDict::new(py);
+        for (k, v) in entries {
+            items.set_item(k, v)?;
+        }
+        Ok(items.into_any())
+    } else {
+        // the other supported values cannot be changed
+        py_to_any(value)?;
+        Ok(value.clone())
+    }
 }
 
 /// Raise the error that extracting a string, e.g. a map key, would raise.

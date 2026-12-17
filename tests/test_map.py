@@ -329,23 +329,54 @@ def test_unsupported_value(value, exception):
 
 
 @pytest.mark.parametrize(
+    "value,exception",
+    [
+        ({"key": object()}, TypeError),
+        ({"key": [1, object()]}, TypeError),
+        ({1: "val"}, TypeError),
+        ({"\ud800": "val"}, UnicodeEncodeError),
+    ],
+    ids=["unsupported", "nested-unsupported", "non-str-key", "surrogate-key"],
+)
+def test_init_unsupported_value(value, exception):
+    with pytest.raises(exception):
+        Map({"key0": 0, **value})
+
+
+def test_init_copies_entries():
+    doc = Doc()
+    inner = [1]
+    entries = {"key0": inner}
+    map0 = Map(entries)
+    inner.append(object())
+    entries["key1"] = object()
+
+    doc["map0"] = map0
+
+    assert map0.to_py() == {"key0": [1]}
+
+
+@pytest.mark.parametrize(
     "value",
     [
         {"key1": 1, "key2": object()},
         {"key1": 1, 2: 3},
         {"key1": 1, "\ud800": 2},
-        {"key1": Map({"key": object()})},
+        {"key1": 1, "key2": [1, object()]},
     ],
     ids=["unsupported", "non-str-key", "surrogate-key", "nested-unsupported"],
 )
 def test_update_unsupported_value(value):
     doc = Doc()
     doc["map0"] = map0 = Map({"key0": "val0"})
+    events = []
+    map0.observe(events.append)
 
     with pytest.raises((TypeError, UnicodeEncodeError)):
         map0.update(value)
 
     assert map0.to_py() == {"key0": "val0"}
+    assert events == []
 
 
 def test_update_mapping():

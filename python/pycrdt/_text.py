@@ -34,7 +34,12 @@ class Text(Sequence):
 
         Args:
             init: The string from which to initialize the text.
+
+        Raises:
+            TypeError: The initial value is not a string.
         """
+        if _integrated is None and init is not None:
+            check_str(init)
         super().__init__(
             init=init,
             _doc=_doc,
@@ -46,11 +51,6 @@ class Text(Sequence):
             return
         with self.doc.transaction() as txn:
             self.integrated.insert(txn._txn, 0, value)
-
-    def _check_prelim(self, seen: set[int]) -> bool:
-        if self._prelim is not None:
-            check_str(self._prelim)
-        return True
 
     def _get_or_insert(self, name: str, doc: Doc) -> _Text:
         assert doc._txn is not None
