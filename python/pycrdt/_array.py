@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Callable, Generic, Iterable, TypeVar, cast, overload
 
 from ._base import (
     BaseDoc,
@@ -11,6 +11,7 @@ from ._base import (
     base_types,
     copy_item,
     event_types,
+    validate_prelims,
 )
 from ._pycrdt import Array as _Array
 from ._pycrdt import ArrayEvent as _ArrayEvent
@@ -54,11 +55,15 @@ class Array(Sequence, Generic[T]):
         """
         if _integrated is None and init is not None:
             init = [copy_item(value) for value in init]
+            validate_prelims(init)
         super().__init__(
             init=init,
             _doc=_doc,
             _integrated=_integrated,
         )
+
+    def _prelim_children(self) -> Iterable[T]:
+        return self._prelim or ()
 
     def _init(self, value: list[T] | None) -> None:
         if value is None:
@@ -232,6 +237,7 @@ class Array(Sequence, Generic[T]):
                     raise RuntimeError("Index out of range")
                 # Copy each item as it is yielded, before inserting anything.
                 values = [copy_item(v) for v in value]
+                validate_prelims(values)
                 for i, v in enumerate(values):
                     self._set(i + key.start, v)
             else:

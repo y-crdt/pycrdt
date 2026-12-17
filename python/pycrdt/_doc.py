@@ -21,7 +21,7 @@ from typing import (
 from anyio import BrokenResourceError, ClosedResourceError, WouldBlock, create_memory_object_stream
 from anyio.streams.memory import MemoryObjectSendStream
 
-from ._base import BaseDoc, BaseType, Typed, base_types, forbid_read_transaction
+from ._base import BaseDoc, BaseType, Typed, base_types, forbid_read_transaction, validate_prelims
 from ._pycrdt import Doc as _Doc
 from ._pycrdt import SubdocsEvent, Subscription, TransactionEvent
 from ._pycrdt import Transaction as _Transaction
@@ -73,10 +73,11 @@ class Doc(BaseDoc, Generic[T]):
             Model=Model,
             allow_multithreading=allow_multithreading,
         )
+        validate_prelims(init.values())
         for k, v in init.items():
             self[k] = v
         if Model is not None:
-            self._twin_doc = Doc(init)
+            self._twin_doc = self._model_copy()
         self._send_streams: dict[
             bool, set[MemoryObjectSendStream[TransactionEvent | SubdocsEvent]]
         ] = {False: set(), True: set()}
@@ -188,6 +189,12 @@ class Doc(BaseDoc, Generic[T]):
             assert txn._txn is not None
             return self._doc.get_update(txn._txn, state)
 
+    def _model_copy(self) -> Doc:
+        """Give model validation independent root wrappers and the current CRDT state."""
+        twin = Doc({key: type(value)() for key, value in self.items() if value is not None})
+        twin.apply_update(self.get_update())
+        return twin
+
     def apply_update(self, update: bytes) -> None:
         """
         Args:
@@ -200,7 +207,7 @@ class Doc(BaseDoc, Generic[T]):
             try:
                 self._Model(**d)
             except Exception as e:
-                self._twin_doc = Doc(dict(self))
+                self._twin_doc = self._model_copy()
                 raise e
         with self.transaction() as txn:
             forbid_read_transaction(txn)
@@ -242,8 +249,13 @@ class Doc(BaseDoc, Generic[T]):
             raise RuntimeError("Key must be of type string")
         with self.transaction() as txn:
             forbid_read_transaction(txn)
+            # Augmented assignment writes the mutated root back to the same key.
+            if value._doc is self and value._root_name == key:
+                return
+            validate_prelims((value,))
             integrated = value._get_or_insert(key, self)
             prelim = value._integrate(self, integrated)
+            value._root_name = key
             value._init(prelim)
 
     def __getitem__(self, key: str) -> T:
@@ -309,14 +321,15 @@ class Doc(BaseDoc, Generic[T]):
     def _roots(self) -> dict[str, T]:
         with self.transaction() as txn:
             assert txn._txn is not None
-            return {
-                key: (
-                    None
-                    if val is None
-                    else cast(Type[T], base_types[type(val)])(_integrated=val, _doc=self)
-                )
-                for key, val in self._doc.roots(txn._txn).items()
-            }
+            roots = {}
+            for key, val in self._doc.roots(txn._txn).items():
+                if val is None:
+                    roots[key] = None
+                else:
+                    root = cast(Type[T], base_types[type(val)])(_integrated=val, _doc=self)
+                    root._root_name = key
+                    roots[key] = root
+            return roots
 
     def observe(
         self,

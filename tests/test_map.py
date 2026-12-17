@@ -5,7 +5,7 @@ from types import MappingProxyType
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
 from anyio.abc import TaskStatus
-from pycrdt import Array, Doc, Map, Text
+from pycrdt import Array, Doc, Map, Text, XmlElement, XmlText
 
 pytestmark = pytest.mark.anyio
 
@@ -357,6 +357,22 @@ def test_preliminary_values_are_independent(accessor):
     assert doc["map"].to_py() == {"first": 0, "child": {"text": "hello", "items": [[1]]}}
     assert nested.is_integrated
     assert child.prelim is None
+
+
+@pytest.mark.parametrize("node", [XmlElement("p"), XmlText("hello")])
+def test_reject_xml_node_before_insertion(node):
+    doc = Doc()
+    doc["map"] = map0 = Map({"a": 0})
+    events = []
+    map0.observe(events.append)
+    values = {"a": 1, "b": node}
+
+    with pytest.raises(TypeError, match="XmlFragment"):
+        map0.update(values)
+    assert map0.to_py() == {"a": 0}
+    assert events == []
+    with pytest.raises(TypeError, match="XmlFragment"):
+        Map(values)
 
 
 def test_init_copies_entries():

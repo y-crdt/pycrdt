@@ -52,3 +52,15 @@ def test_model():
 
     assert str(local_doc["timestamp"]) == "2020-02-02T03:04:05Z"
     assert list(local_doc["dimensions"]) == ["10", "30"]
+
+
+def test_model_keeps_original_root_and_initial_state():
+    class Message(BaseModel):
+        text: str
+
+    text = Text("hello")
+    doc = Doc({"text": text}, Model=Message)
+    assert text.doc is doc
+    assert str(text) == "hello"
+    assert str(doc._twin_doc["text"]) == "hello"
+    assert doc._twin_doc["text"].doc is doc._twin_doc

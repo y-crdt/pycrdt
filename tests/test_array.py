@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
 from anyio.abc import TaskStatus
-from pycrdt import Array, Assoc, Doc, Map, StickyIndex, Text
+from pycrdt import Array, Assoc, Doc, Map, StickyIndex, Text, XmlElement, XmlText
 
 pytestmark = pytest.mark.anyio
 
@@ -362,6 +362,22 @@ def test_unsupported_item_inserts_nothing(insert):
 
     assert array.to_py() == [0]
     assert events == []
+
+
+@pytest.mark.parametrize("node", [XmlElement("p"), XmlText("hello")])
+def test_reject_xml_node_before_insertion(node):
+    doc = Doc()
+    doc["array"] = array = Array([0])
+    events = []
+    array.observe(events.append)
+    values = [1, node]
+
+    with pytest.raises(TypeError, match="XmlFragment"):
+        array.extend(values)
+    assert array.to_py() == [0]
+    assert events == []
+    with pytest.raises(TypeError, match="XmlFragment"):
+        Array(values)
 
 
 def test_init_copies_items():

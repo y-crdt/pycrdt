@@ -19,6 +19,7 @@ from ._base import (
     base_types,
     copy_item,
     event_types,
+    validate_prelims,
 )
 from ._pycrdt import Map as _Map
 from ._pycrdt import MapEvent as _MapEvent
@@ -63,11 +64,15 @@ class Map(BaseType, Generic[T]):
         """
         if _integrated is None and init is not None:
             init = copy_items(init.items())
+            validate_prelims(init.values())
         super().__init__(
             init=init,
             _doc=_doc,
             _integrated=_integrated,
         )
+
+    def _prelim_children(self) -> Iterable[T]:
+        return self._prelim.values() if self._prelim is not None else ()
 
     def _init(self, value: dict[str, T] | None) -> None:
         if value is None:
@@ -198,7 +203,9 @@ class Map(BaseType, Generic[T]):
         """
         if not isinstance(key, str):
             raise RuntimeError("Key must be of type string")
-        with self.doc.transaction():
+        with self.doc.transaction() as txn:
+            self._forbid_read_transaction(txn)
+            validate_prelims((value,))
             self._set(key, value)
 
     def __iter__(self) -> Iterable[str]:
@@ -338,7 +345,9 @@ class Map(BaseType, Generic[T]):
         """
         with self.doc.transaction() as txn:
             self._forbid_read_transaction(txn)
-            self._init(copy_items(value.items()))
+            items = copy_items(value.items())
+            validate_prelims(items.values())
+            self._init(items)
 
     def observe(self, callback: Callable[[MapEvent], None]) -> Subscription:
         """
