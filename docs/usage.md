@@ -115,9 +115,11 @@ with doc.transaction():
 
 Transactions can be nested: when a transaction is created inside another one, changes will be made in the outer transaction.
 In the following example, all changes are made in transaction `t0`.
+The transaction's `doc` property gives you access to the original document.
 
 ```py
 with doc.transaction() as t0:
+    assert t0.doc is doc
     text0 += ", World!"
     with doc.transaction() as t1:
         array0.append("bar")
@@ -394,9 +396,25 @@ untyped_doc: Doc = doc._
 untyped_map: Map = doc.map0._
 ```
 
-## Async worker access
+## Asynchronous documents
 
-`AsyncDoc` lets you offload document operations to worker threads:
+`AsyncDoc` is primarily designed to offload document operations to a worker
+thread so the event loop can keep processing other tasks during expensive
+operations such as applying or encoding large updates.
+
+Use `await AsyncDoc.create(...)` to create a new `Doc` and initialize it on a
+worker thread by default. If you already have a `Doc`, wrap it synchronously
+with `AsyncDoc(existing_doc)`. The wrapper takes exclusive ownership, so
+access the original document and its shared types only through `AsyncDoc`.
+
+`AsyncDoc.transact()` passes the active `Transaction` to a synchronous callback,
+followed by any positional arguments you supply. Use `txn.doc` to access the
+document and `txn.origin` to read the origin passed to `transact()`.
+By default, the callback, commit and update encoding all run on the worker
+thread. Each call waits for the previous transaction on the same document
+and its update delivery to finish. Pass `in_thread=False` to either constructor
+to run transactions on the event loop. With `AsyncDoc.create()`, this also
+runs initialization on the event loop.
 
 ```py
 from pycrdt import AsyncDoc, Text
@@ -404,34 +422,72 @@ from pycrdt import AsyncDoc, Text
 doc = await AsyncDoc.create({"text": Text("Hello")})
 
 
-def edit(doc, suffix):
-    with doc.transaction(origin="edit"):
-        doc["text"] += suffix
-        return str(doc["text"])
+def edit(txn, suffix):
+    txn.doc["text"] += suffix
+    return str(txn.doc["text"])
 
 
-text = await doc.run_sync(edit, ", World")
-update = await doc.get_update()
-state = await doc.get_state()
-await doc.apply_update(update)
+text = await doc.transact(edit, ", World", origin="edit")
+
+# Send the replica only the changes it is missing.
+replica = await AsyncDoc.create({"text": Text()})
+state = await replica.get_state()
+update = await doc.get_update(state)
+await replica.apply_update(update)
+assert await replica.transact(lambda txn: str(txn.doc["text"])) == "Hello, World"
 ```
 
-Subscribe to update bytes before making changes:
+Subscribe before making changes to receive the binary update for each transaction.
+The edit below produces the update returned by `receive()`.
 
 ```py
-async with doc.updates(max_buffer_bytes=1024 * 1024) as updates:
-    await doc.run_sync(edit, "!")
+async with doc.updates() as updates:
+    await doc.transact(edit, "!")
     update = await updates.receive()
-    # To consume updates continuously, use:
-    # async for update in updates:
+    await replica.apply_update(update)
+    assert await replica.transact(lambda txn: str(txn.doc["text"])) == "Hello, World!"
 ```
 
-`max_buffer_bytes` limits the total payload size of queued updates. The
-default is unbounded. If an incoming update would exceed the limit, the
-subscription ends after the consumer drains the queued updates. The consumer
-then needs to resynchronize.
+All subscriptions on an `AsyncDoc` share one buffer. Each subscription starts
+with the next update and reads at its own pace. The buffer stores each update
+once and releases it when every subscription that was open at the time has
+read it or closed.
 
-Access the underlying `Doc` and its shared types only inside `run_sync` callbacks.
+`updates.clone()` creates another receiver for the same subscription. Each
+update goes to only one receiver in that subscription. If each consumer needs
+every update, open a separate `doc.updates()` subscription for each one.
+
+Pass `max_buffer_bytes` to `AsyncDoc.create()` or `AsyncDoc(existing_doc, ...)`
+to limit the total size of buffered update payloads for that document.
+The default is 1 GiB. Pass `max_buffer_bytes=None` for an unbounded buffer.
+
+If the next update would exceed the limit, the producer waits until enough
+space is available. The following example sets a limit of 1 MiB and runs
+the producer in a separate task.
+
+```py
+from anyio import create_task_group
+
+doc = await AsyncDoc.create({"text": Text("Hello")}, max_buffer_bytes=1024 * 1024)
+async with doc.updates() as updates:
+    async with create_task_group() as tg:
+        tg.start_soon(doc.transact, edit, "!")
+        update = await updates.receive()
+```
+
+A slow subscriber can delay all transactions on the same document. Consume
+updates in a separate task that can receive without accessing the document.
+Close subscriptions when you no longer need them to release unread updates.
+
+If a single update exceeds the entire limit, the edit still commits and all
+active subscriptions miss the update. The producer raises an `ExceptionGroup`
+with one `anyio.WouldBlock` per subscription. Each error reports the update
+size, the buffer limit and the name of the task that opened the subscription.
+The streams stay open, so resynchronize any replicas that depend on them.
+
+Access the underlying `Doc` and its shared types only inside `transact` callbacks.
+Edits commit even when the callback raises. Pass `origin=` to `transact()` or
+`apply_update()` to identify the source of a change.
 `apply_update()` releases the GIL for large updates based on the size in bytes.
 `get_update()` uses CRDT clock units to estimate encoding work. A large string
 stored in a single map entry counts as one clock unit, so a large encoded update

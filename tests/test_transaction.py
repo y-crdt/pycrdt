@@ -25,6 +25,7 @@ def test_callback_transaction():
     def callback(event):
         target = event.target
         doc = target.doc
+        assert event.transaction.doc is doc
         with doc.transaction():
             events.append(target.to_py())
             with doc.transaction():
@@ -46,6 +47,14 @@ def test_callback_transaction():
         {"foo": "bar"},
         '{"foo":"bar"}',
     ]
+
+
+def test_transaction_doc():
+    doc = Doc({"text": Text()})
+    with doc.transaction() as txn:
+        assert txn.doc is doc
+        txn.doc["text"] += "hello"
+    assert str(doc["text"]) == "hello"
 
 
 def test_origin():

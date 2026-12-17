@@ -197,8 +197,8 @@ def test_plain_doc_keeps_gil(update):
 async def test_async_doc_releases_gil(update):
     doc = await AsyncDoc.create()
 
-    def apply_and_encode(inner):
-        assert probe_during_call(partial(inner.apply_update, update))
-        assert probe_during_call(inner.get_update)
+    def apply_and_encode(txn):
+        assert probe_during_call(partial(txn.doc.apply_update, update))
+        assert probe_during_call(txn.doc.get_update)
 
-    await doc.run_sync(apply_and_encode)
+    await doc.transact(apply_and_encode)
