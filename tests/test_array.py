@@ -1,5 +1,6 @@
 import json
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
@@ -385,6 +386,23 @@ def test_init_copies_items():
     assert array.to_py()[3] == [3]
 
 
+@pytest.mark.parametrize("accessor", ["prelim", "to_py"])
+def test_preliminary_values_are_independent(accessor):
+    nested = Text("hello")
+    child = Array([nested, {"items": [1], "data": bytearray(b"a")}])
+    assert child.prelim[0] is nested
+    values = child.prelim if accessor == "prelim" else child.to_py()
+    values[1]["items"].append(object())
+    values[1]["data"][0] = ord("b")
+    values.append(object())
+
+    doc = Doc({"array": Array()})
+    doc["array"].extend([0, child])
+    assert doc["array"].to_py() == [0, ["hello", {"items": [1], "data": b"a"}]]
+    assert nested.is_integrated
+    assert child.prelim is None
+
+
 def test_init_iterator():
     doc = Doc()
     values = iter([1, 2])
@@ -407,32 +425,52 @@ def test_extend_iterator():
     assert array.to_py() == [0, 1, 1]
 
 
-def test_insert_unsupported_value_in_read_transaction():
+def test_extend_iterator_reusing_mutable_item():
+    doc = Doc()
+    doc["array"] = array = Array()
+
+    def items():
+        item = [1]
+        yield item
+        item[0] = 2
+        yield item
+
+    array.extend(items())
+    assert array.to_py() == [[1], [2]]
+
+
+def test_read_transaction_rejects_writes_before_inspecting_values():
     doc = Doc()
     doc["array"] = array = Array([0])
     doc["map"] = map0 = Map()
     doc["text"] = text = Text()
-    errors = []
+    items = iter([1])
+    mapping = Mock(spec=dict)
+    called = False
 
     def callback(event):
+        nonlocal called
+        called = True
+        with pytest.raises(RuntimeError, match="Read-only transaction"):
+            array[99] = 1
+        with pytest.raises(RuntimeError, match="Read-only transaction"):
+            array[0:0] = items
         for insert in (
             lambda: array.extend([1, object()]),
             lambda: map0.update({"key": object()}),
             lambda: array.extend([]),
             lambda: map0.update({}),
+            lambda: map0.update(mapping),
         ):
-            try:
+            with pytest.raises(RuntimeError, match="Read-only transaction"):
                 insert()
-            except Exception as exception:
-                errors.append(type(exception))
-            else:
-                errors.append(None)
 
     sub = text.observe(callback)  # noqa: F841
     text += "a"
 
-    # inserting in a read-only transaction fails first, unless there is nothing to insert
-    assert errors == [RuntimeError, RuntimeError, None, None]
+    assert called
+    assert next(items) == 1
+    mapping.items.assert_not_called()
 
 
 def test_getitem_wrong_type():

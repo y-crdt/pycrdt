@@ -217,6 +217,7 @@ class Array(Sequence, Generic[T]):
             RuntimeError: Index must be of type integer.
         """
         with self.doc.transaction() as txn:
+            self._forbid_read_transaction(txn)
             if isinstance(key, int):
                 key = self._check_index(key)
                 # insert before deleting, so that the item is kept if the value cannot be inserted
@@ -229,12 +230,9 @@ class Array(Sequence, Generic[T]):
                     raise RuntimeError("Start and stop must be equal")
                 if key.start > len(self) or key.start < 0:
                     raise RuntimeError("Index out of range")
-                values = list(value)
-                if values:
-                    # a read-only transaction fails whether the items are supported or not
-                    self._forbid_read_transaction(txn)
-                # copy all the items first, so that none is inserted if one cannot be
-                for i, v in enumerate([copy_item(v) for v in values]):
+                # Copy each item as it is yielded, before inserting anything.
+                values = [copy_item(v) for v in value]
+                for i, v in enumerate(values):
                     self._set(i + key.start, v)
             else:
                 raise RuntimeError("Index must be of type integer")
@@ -364,6 +362,13 @@ class Array(Sequence, Generic[T]):
         with self.doc.transaction() as txn:
             return self.integrated.to_json(txn._txn)
 
+    @property
+    def prelim(self) -> list[T] | None:
+        """Return a copy of the initial items, preserving shared type and document references."""
+        if self._prelim is None:
+            return None
+        return [copy_item(value) for value in self._prelim]
+
     def to_py(self) -> list[T] | None:
         """
         Recursively converts the array's items to Python objects, and
@@ -374,10 +379,9 @@ class Array(Sequence, Generic[T]):
             The array recursively converted to Python objects, or `None`.
         """
         if self._integrated is None:
-            if self._prelim is None:
+            py = self.prelim
+            if py is None:
                 return None
-            # copy the preliminary items, so that their shared types are not replaced
-            py = list(self._prelim)
         else:
             py = [value for value in self]
         for idx, val in enumerate(py):

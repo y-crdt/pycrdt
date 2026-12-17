@@ -17,13 +17,12 @@ from ._base import (
     BaseType,
     Typed,
     base_types,
-    check_str,
     copy_item,
     event_types,
 )
 from ._pycrdt import Map as _Map
 from ._pycrdt import MapEvent as _MapEvent
-from ._pycrdt import Subscription
+from ._pycrdt import Subscription, check_str
 
 if TYPE_CHECKING:
     from ._doc import Doc
@@ -122,6 +121,13 @@ class Map(BaseType, Generic[T]):
         with self.doc.transaction() as txn:
             return self.integrated.to_json(txn._txn)
 
+    @property
+    def prelim(self) -> dict[str, T] | None:
+        """Return a copy of the initial entries, preserving shared type and document references."""
+        if self._prelim is None:
+            return None
+        return copy_items(self._prelim.items())
+
     def to_py(self) -> dict[str, T] | None:
         """
         Recursively converts the map's items to Python objects, and
@@ -132,10 +138,9 @@ class Map(BaseType, Generic[T]):
             The map recursively converted to Python objects, or `None`.
         """
         if self._integrated is None:
-            if self._prelim is None:
+            py = self.prelim
+            if py is None:
                 return None
-            # copy the preliminary items, so that their shared types are not replaced
-            py = dict(self._prelim)
         else:
             py = dict(self)
         for key, val in py.items():
@@ -332,11 +337,8 @@ class Map(BaseType, Generic[T]):
             TypeError: A key or a value is not supported.
         """
         with self.doc.transaction() as txn:
-            items = list(value.items())
-            if items:
-                # a read-only transaction fails whether the entries are supported or not
-                self._forbid_read_transaction(txn)
-            self._init(copy_items(items))
+            self._forbid_read_transaction(txn)
+            self._init(copy_items(value.items()))
 
     def observe(self, callback: Callable[[MapEvent], None]) -> Subscription:
         """

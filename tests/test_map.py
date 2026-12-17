@@ -343,6 +343,22 @@ def test_init_unsupported_value(value, exception):
         Map({"key0": 0, **value})
 
 
+@pytest.mark.parametrize("accessor", ["prelim", "to_py"])
+def test_preliminary_values_are_independent(accessor):
+    nested = Text("hello")
+    child = Map({"text": nested, "items": ([1],)})
+    assert child.prelim["text"] is nested
+    values = child.prelim if accessor == "prelim" else child.to_py()
+    values["items"][0].append(object())
+    values["extra"] = object()
+
+    doc = Doc({"map": Map()})
+    doc["map"].update({"first": 0, "child": child})
+    assert doc["map"].to_py() == {"first": 0, "child": {"text": "hello", "items": [[1]]}}
+    assert nested.is_integrated
+    assert child.prelim is None
+
+
 def test_init_copies_entries():
     doc = Doc()
     inner = [1]

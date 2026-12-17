@@ -26,7 +26,6 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 from ._pycrdt import Doc as _Doc
 from ._pycrdt import SubdocChanges, Subscription, copy_value
 from ._pycrdt import Transaction as _Transaction
-from ._pycrdt import check_str as check_str
 from ._sticky_index import Assoc, StickyIndex
 from ._transaction import ReadTransaction, Transaction
 

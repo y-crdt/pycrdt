@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Iterator, cast
 
-from ._base import BaseEvent, BaseType, Sequence, base_types, check_str, event_types
-from ._pycrdt import Subscription
+from ._base import BaseEvent, BaseType, Sequence, base_types, event_types
+from ._pycrdt import Subscription, check_str
 from ._pycrdt import Text as _Text
 from ._pycrdt import TextEvent as _TextEvent
 
