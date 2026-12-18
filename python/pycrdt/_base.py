@@ -25,7 +25,7 @@ from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from ._pycrdt import Doc as _Doc
-from ._pycrdt import SubdocChanges, Subscription, copy_value
+from ._pycrdt import PrelimValue, SubdocChanges, Subscription
 from ._pycrdt import Transaction as _Transaction
 from ._sticky_index import Assoc, StickyIndex
 from ._transaction import ReadTransaction, Transaction
@@ -43,17 +43,18 @@ def forbid_read_transaction(txn: Transaction):
         raise RuntimeError("Read-only transaction cannot be used to modify document structure")
 
 
-def copy_item(value: Any) -> Any:
-    """
-    Returns a copy of a plain item, raising the error that inserting it would raise, so that
-    it is checked before anything is inserted and cannot be changed afterwards.
-    """
+def prepare_item(value: Any) -> Any:
+    """Convert plain values once and keep shared types and documents by reference."""
     if isinstance(value, BaseType):
         value._validate_as_item()
         return value
     if isinstance(value, BaseDoc):
         return value
-    return copy_value(value)
+    return PrelimValue(value)
+
+
+def unpack_item(value: Any) -> Any:
+    return value.to_py() if isinstance(value, PrelimValue) else value
 
 
 def validate_prelims(values: Iterable[Any], seen: set[int] | None = None) -> None:

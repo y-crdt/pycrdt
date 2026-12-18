@@ -9,8 +9,9 @@ from ._base import (
     Sequence,
     Typed,
     base_types,
-    copy_item,
     event_types,
+    prepare_item,
+    unpack_item,
     validate_prelims,
 )
 from ._pycrdt import Array as _Array
@@ -54,7 +55,7 @@ class Array(Sequence, Generic[T]):
             TypeError: An item is not supported.
         """
         if _integrated is None and init is not None:
-            init = [copy_item(value) for value in init]
+            init = [prepare_item(value) for value in init]
             validate_prelims(init)
         super().__init__(
             init=init,
@@ -235,8 +236,8 @@ class Array(Sequence, Generic[T]):
                     raise RuntimeError("Start and stop must be equal")
                 if key.start > len(self) or key.start < 0:
                     raise RuntimeError("Index out of range")
-                # Copy each item as it is yielded, before inserting anything.
-                values = [copy_item(v) for v in value]
+                # Convert each item as it is yielded, before inserting anything.
+                values = [prepare_item(v) for v in value]
                 validate_prelims(values)
                 for i, v in enumerate(values):
                     self._set(i + key.start, v)
@@ -373,7 +374,7 @@ class Array(Sequence, Generic[T]):
         """Return a copy of the initial items, preserving shared type and document references."""
         if self._prelim is None:
             return None
-        return [copy_item(value) for value in self._prelim]
+        return [unpack_item(value) for value in self._prelim]
 
     def to_py(self) -> list[T] | None:
         """

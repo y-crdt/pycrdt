@@ -3,11 +3,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Iterator, overload
 
 from ._base import BaseEvent, BaseType, base_types, event_types, validate_prelims
+from ._pycrdt import PrelimValue, check_str
 from ._pycrdt import XmlElement as _XmlElement
 from ._pycrdt import XmlEvent as _XmlEvent
 from ._pycrdt import XmlFragment as _XmlFragment
 from ._pycrdt import XmlText as _XmlText
-from ._pycrdt import check_str, copy_value
 
 if TYPE_CHECKING:
     from typing import Any, Iterable, Mapping, Sized, TypeVar
@@ -58,11 +58,11 @@ def _copy_children(
     return result
 
 
-def _copy_attributes(attributes: Iterable[tuple[str, Any]]) -> list[tuple[str, Any]]:
+def _prepare_attributes(attributes: Iterable[tuple[str, Any]]) -> list[tuple[str, PrelimValue]]:
     result = []
     for key, value in attributes:
         check_str(key)
-        result.append((key, copy_value(value)))
+        result.append((key, PrelimValue(value)))
     return result
 
 
@@ -160,7 +160,7 @@ class XmlFragment(_XmlFragmentTraitMixin):
 
 
 class XmlElement(_XmlFragmentTraitMixin, _XmlTraitMixin):
-    _prelim: tuple[str, list[tuple[str, Any]], list[str | XmlElement | XmlText]] | None
+    _prelim: tuple[str, list[tuple[str, PrelimValue]], list[str | XmlElement | XmlText]] | None
     _integrated: _XmlElement | None
 
     def __init__(
@@ -190,7 +190,7 @@ class XmlElement(_XmlFragmentTraitMixin, _XmlTraitMixin):
         check_str(tag)
         if isinstance(attributes, dict):
             attributes = attributes.items()
-        attrs = _copy_attributes(attributes) if attributes is not None else []
+        attrs = _prepare_attributes(attributes) if attributes is not None else []
         children = _copy_children(contents) if contents is not None else []
         super().__init__(init=(tag, attrs, children))
 
@@ -204,7 +204,7 @@ class XmlElement(_XmlFragmentTraitMixin, _XmlTraitMixin):
         if self._prelim is None:
             return None
         tag, attrs, children = self._prelim
-        return tag, _copy_attributes(attrs), list(children)
+        return tag, [(key, value.to_py()) for key, value in attrs], list(children)
 
     def to_py(self) -> None:
         raise ValueError("XmlElement has no Python equivalent")
@@ -213,7 +213,8 @@ class XmlElement(_XmlFragmentTraitMixin, _XmlTraitMixin):
         raise ValueError("Cannot get an XmlElement from a doc, get an XmlFragment instead")
 
     def _init(
-        self, value: tuple[str, list[tuple[str, Any]], list[str | XmlElement | XmlText]] | None
+        self,
+        value: tuple[str, list[tuple[str, PrelimValue]], list[str | XmlElement | XmlText]] | None,
     ):
         assert value is not None
         _, attrs, contents = value

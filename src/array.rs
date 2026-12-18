@@ -21,7 +21,7 @@ use yrs::types::array::{ArrayPrelim, ArrayEvent as _ArrayEvent};
 use yrs::types::map::MapPrelim;
 use crate::transaction::Transaction;
 use crate::subscription::Subscription;
-use crate::type_conversions::{events_into_py, py_to_any, ToPython};
+use crate::type_conversions::{events_into_py, value_for_insert, ToPython};
 use crate::text::Text;
 use crate::map::Map;
 use crate::doc::Doc;
@@ -53,7 +53,7 @@ impl Array {
     fn insert(&self, txn: &mut Transaction, index: u32, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut _t = txn.transaction()?;
         let mut t = _t.as_mut().unwrap().as_mut();
-        let v = py_to_any(value)?;
+        let v = value_for_insert(value)?;
         self.array.insert(&mut t, index, v);
         Ok(())
     }

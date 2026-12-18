@@ -282,35 +282,29 @@ pub fn py_to_any<'py>(value: &Bound<'py, PyAny>) -> PyResult<Any> {
     }
 }
 
-/// Copy the value, raising the error that converting it with [`py_to_any`] would raise, so that
-/// a preliminary value is checked once and cannot be changed afterwards.
-#[pyfunction]
-pub fn copy_value<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let py = value.py();
-    if let Ok(v) = value.cast::<PyByteArray>() {
-        Ok(PyByteArray::new(py, &v.to_vec()).into_any())
-    } else if let Ok(v) = value.cast::<PyList>() {
-        let items = v.iter().map(|i| copy_value(&i)).collect::<PyResult<Vec<_>>>()?;
-        Ok(PyList::new(py, items)?.into_any())
-    } else if let Ok(v) = value.cast::<PyTuple>() {
-        let items = v.iter().map(|i| copy_value(&i)).collect::<PyResult<Vec<_>>>()?;
-        Ok(PyTuple::new(py, items)?.into_any())
-    } else if let Ok(v) = value.cast::<PyDict>() {
-        let mut entries = Vec::new();
-        for (k, v) in v.iter() {
-            k.cast::<PyString>()?.to_str()?;
-            entries.push((k, copy_value(&v)?));
-        }
-        // set the entries after iterating, since hashing the keys can run Python code
-        let items = PyDict::new(py);
-        for (k, v) in entries {
-            items.set_item(k, v)?;
-        }
-        Ok(items.into_any())
+/// A plain value converted before the first mutation in a batch.
+#[pyclass(frozen, module = "pycrdt._pycrdt")]
+pub struct PrelimValue(Any);
+
+#[pymethods]
+impl PrelimValue {
+    #[new]
+    fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        py_to_any(value).map(Self)
+    }
+
+    fn to_py<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        self.0.clone().into_py(py)
+    }
+}
+
+pub fn value_for_insert(value: &Bound<'_, PyAny>) -> PyResult<Any> {
+    if let Ok(prelim) = value.cast::<PrelimValue>() {
+        // Yrs shares the contents of strings, buffers, arrays and maps through Arc.
+        Ok(prelim.get().0.clone())
     } else {
-        // the other supported values cannot be changed
-        py_to_any(value)?;
-        Ok(value.clone())
+        // Single assignments can convert directly without preparing a batch.
+        py_to_any(value)
     }
 }
 

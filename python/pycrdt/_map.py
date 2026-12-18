@@ -17,8 +17,9 @@ from ._base import (
     BaseType,
     Typed,
     base_types,
-    copy_item,
     event_types,
+    prepare_item,
+    unpack_item,
     validate_prelims,
 )
 from ._pycrdt import Map as _Map
@@ -63,7 +64,7 @@ class Map(BaseType, Generic[T]):
             TypeError: A key or a value is not supported.
         """
         if _integrated is None and init is not None:
-            init = copy_items(init.items())
+            init = prepare_items(init.items())
             validate_prelims(init.values())
         super().__init__(
             init=init,
@@ -131,7 +132,7 @@ class Map(BaseType, Generic[T]):
         """Return a copy of the initial entries, preserving shared type and document references."""
         if self._prelim is None:
             return None
-        return copy_items(self._prelim.items())
+        return {key: unpack_item(value) for key, value in self._prelim.items()}
 
     def to_py(self) -> dict[str, T] | None:
         """
@@ -347,7 +348,7 @@ class Map(BaseType, Generic[T]):
         """
         with self.doc.transaction() as txn:
             self._forbid_read_transaction(txn)
-            items = copy_items(value.items())
+            items = prepare_items(value.items())
             validate_prelims(items.values())
             self._init(items)
 
@@ -361,13 +362,12 @@ class Map(BaseType, Generic[T]):
         return super().observe(cast(Callable[[BaseEvent], None], callback))
 
 
-def copy_items(items: Iterable[tuple[Any, Any]]) -> dict[str, Any]:
-    # see copy_item()
-    copy = {}
+def prepare_items(items: Iterable[tuple[Any, Any]]) -> dict[str, Any]:
+    prepared = {}
     for key, value in items:
         check_str(key)
-        copy[key] = copy_item(value)
-    return copy
+        prepared[key] = prepare_item(value)
+    return prepared
 
 
 class TypedMap(Typed):

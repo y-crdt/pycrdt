@@ -80,3 +80,17 @@ def test_inserted_array_keeps_original_contents():
         outer.append(child)
     child.append(3)
     assert doc["array"].to_py() == [[1, 2, 3]]
+
+
+def test_plain_values_use_the_same_types_before_and_after_integration():
+    value = {"items": (1, b"bytes")}
+    array = Array([value])
+    mapping = Map({"key": value})
+    items = [array.prelim[0], array.to_py()[0], mapping.prelim["key"], mapping.to_py()["key"]]
+
+    doc = Doc({"array": array, "map": mapping})
+    items.extend([doc["array"].to_py()[0], doc["map"].to_py()["key"]])
+    for item in items:
+        assert item == {"items": [1, b"bytes"]}
+        assert isinstance(item["items"][0], float)
+        assert isinstance(item["items"][1], bytearray)
