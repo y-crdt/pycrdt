@@ -17,6 +17,7 @@ use crate::map::Map;
 use crate::transaction::Transaction;
 use crate::subscription::{Subscription, NEXT_KEY};
 use crate::type_conversions::ToPython;
+use crate::update::{encode_work, DETACH_MIN_SIZE, ENCODE_DETACH_MIN_WORK};
 use crate::xml::XmlFragment;
 
 
@@ -244,26 +245,59 @@ impl Doc {
         Ok(Python::attach(|py| PyBytes::new(py, &state).into()))
     }
 
-    fn get_update(&self, txn: &Transaction, state: &Bound<'_, PyBytes>) -> PyResult<Py<PyAny>> {
-        let mut _t = txn.transaction()?;
-        let t1 = _t.as_mut().unwrap();
-        let t = t1.as_ref();
-        let state: &[u8] = state.extract()?;
-        let Ok(state_vector) = StateVector::decode_v1(&state) else {
+    #[pyo3(signature = (txn, state, *, detach=false))]
+    fn get_update(
+        &self,
+        py: Python<'_>,
+        txn: &Transaction,
+        state: &Bound<'_, PyBytes>,
+        detach: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let mut guard = txn.transaction()?;
+        let cell = guard.as_mut().unwrap();
+        let Ok(state_vector) = StateVector::decode_v1(state.as_bytes()) else {
             return Err(PyValueError::new_err("Cannot decode state"));
         };
-        let update = t.encode_diff_v1(&state_vector);
-        let bytes: Py<PyAny> = Python::attach(|py| PyBytes::new(py, &update).into());
-        Ok(bytes)
+        let update = match cell {
+            crate::transaction::Cell::Owned(t)
+                if detach && encode_work(&t.state_vector(), &state_vector) >= ENCODE_DETACH_MIN_WORK =>
+            {
+                // TransactionMut is Send. Move its exclusive borrow into the closure.
+                py.detach(move || t.encode_diff_v1(&state_vector))
+            }
+            _ => cell.as_ref().encode_diff_v1(&state_vector),
+        };
+        Ok(PyBytes::new(py, &update).into())
     }
 
-    fn apply_update(&mut self, txn: &mut Transaction, update: &Bound<'_, PyBytes>) -> PyResult<()> {
-        let u = Update::decode_v1(update.as_bytes())
-            .map_err(|e| PyValueError::new_err(format!("Cannot decode update: {}", e)))?;
+    #[pyo3(signature = (txn, update, *, detach=false))]
+    fn apply_update(
+        &mut self,
+        py: Python<'_>,
+        txn: &mut Transaction,
+        update: &Bound<'_, PyBytes>,
+        detach: bool,
+    ) -> PyResult<()> {
+        let bytes = update.as_bytes();
+        let decode = || {
+            Update::decode_v1(bytes)
+                .map_err(|e| PyValueError::new_err(format!("Cannot decode update: {}", e)))
+        };
+        let apply = |t: &mut TransactionMut<'_>, u| {
+            t.apply_update(u)
+                .map_err(|e| PyRuntimeError::new_err(format!("Cannot apply update: {}", e)))
+        };
+        if detach && bytes.len() >= DETACH_MIN_SIZE {
+            let mut guard = txn.transaction()?;
+            if let crate::transaction::Cell::Owned(t) = guard.as_mut().unwrap() {
+                // AsyncDoc serializes access. Observers run later at commit.
+                return py.detach(move || apply(t, decode()?));
+            }
+        }
+        let u = decode()?;
         let mut _t = txn.transaction()?;
         let t = _t.as_mut().unwrap().as_mut();
-        t.apply_update(u)
-            .map_err(|e| PyRuntimeError::new_err(format!("Cannot apply update: {}", e)))
+        apply(t, u)
     }
 
     fn roots(&self, py: Python<'_>, txn: &mut Transaction) -> PyResult<Py<PyAny>> {

@@ -393,3 +393,46 @@ from pycrdt import Doc, Map
 untyped_doc: Doc = doc._
 untyped_map: Map = doc.map0._
 ```
+
+## Async worker access
+
+`AsyncDoc` lets you offload document operations to worker threads:
+
+```py
+from pycrdt import AsyncDoc, Text
+
+doc = await AsyncDoc.create({"text": Text("Hello")})
+
+
+def edit(doc, suffix):
+    with doc.transaction(origin="edit"):
+        doc["text"] += suffix
+        return str(doc["text"])
+
+
+text = await doc.run_sync(edit, ", World")
+update = await doc.get_update()
+state = await doc.get_state()
+await doc.apply_update(update)
+```
+
+Subscribe to update bytes before making changes:
+
+```py
+async with doc.updates(max_buffer_bytes=1024 * 1024) as updates:
+    await doc.run_sync(edit, "!")
+    update = await updates.receive()
+    # To consume updates continuously, use:
+    # async for update in updates:
+```
+
+`max_buffer_bytes` limits the total payload size of queued updates. The
+default is unbounded. If an incoming update would exceed the limit, the
+subscription ends after the consumer drains the queued updates. The consumer
+then needs to resynchronize.
+
+Access the underlying `Doc` and its shared types only inside `run_sync` callbacks.
+`apply_update()` releases the GIL for large updates based on the size in bytes.
+`get_update()` uses CRDT clock units to estimate encoding work. A large string
+stored in a single map entry counts as one clock unit, so a large encoded update
+can still be produced with the GIL held.
