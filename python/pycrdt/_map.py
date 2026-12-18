@@ -205,7 +205,9 @@ class Map(BaseType, Generic[T]):
             raise RuntimeError("Key must be of type string")
         with self.doc.transaction() as txn:
             self._forbid_read_transaction(txn)
-            validate_prelims((value,))
+            if isinstance(value, BaseType):
+                value._validate_as_item()
+                validate_prelims((value,))
             self._set(key, value)
 
     def __iter__(self) -> Iterable[str]:

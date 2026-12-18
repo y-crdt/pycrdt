@@ -367,8 +367,11 @@ def test_reject_xml_node_before_insertion(node):
     map0.observe(events.append)
     values = {"a": 1, "b": node}
 
-    with pytest.raises(TypeError, match="XmlFragment"):
+    with pytest.raises(TypeError, match="XmlFragment") as update_error:
         map0.update(values)
+    with pytest.raises(TypeError) as assignment_error:
+        map0["a"] = node
+    assert str(assignment_error.value) == str(update_error.value)
     assert map0.to_py() == {"a": 0}
     assert events == []
     with pytest.raises(TypeError, match="XmlFragment"):
