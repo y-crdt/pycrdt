@@ -12,7 +12,7 @@ use yrs::types::array::ArrayPrelim;
 use yrs::types::map::{MapPrelim, MapEvent as _MapEvent};
 use crate::transaction::Transaction;
 use crate::subscription::Subscription;
-use crate::type_conversions::{EntryChangeWrapper, events_into_py, py_to_any, ToPython};
+use crate::type_conversions::{EntryChangeWrapper, events_into_py, value_for_insert, ToPython};
 use crate::text::Text;
 use crate::array::Array;
 use crate::doc::Doc;
@@ -43,7 +43,7 @@ impl Map {
     fn insert(&self, txn: &mut Transaction, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let mut _t = txn.transaction()?;
         let mut t = _t.as_mut().unwrap().as_mut();
-        let v = py_to_any(value)?;
+        let v = value_for_insert(value)?;
         self.map.insert(&mut t, key, v);
         Ok(())
     }

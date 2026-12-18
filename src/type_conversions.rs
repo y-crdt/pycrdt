@@ -282,6 +282,38 @@ pub fn py_to_any<'py>(value: &Bound<'py, PyAny>) -> PyResult<Any> {
     }
 }
 
+/// A plain value converted before the first mutation in a batch.
+#[pyclass(frozen, module = "pycrdt._pycrdt")]
+pub struct PrelimValue(Any);
+
+#[pymethods]
+impl PrelimValue {
+    #[new]
+    fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        py_to_any(value).map(Self)
+    }
+
+    fn to_py<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        self.0.clone().into_py(py)
+    }
+}
+
+pub fn value_for_insert(value: &Bound<'_, PyAny>) -> PyResult<Any> {
+    if let Ok(prelim) = value.cast::<PrelimValue>() {
+        // Yrs shares the contents of strings, buffers, arrays and maps through Arc.
+        Ok(prelim.get().0.clone())
+    } else {
+        // Single assignments can convert directly without preparing a batch.
+        py_to_any(value)
+    }
+}
+
+/// Raise the error that extracting a string, e.g. a map key, would raise.
+#[pyfunction]
+pub fn check_str(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    value.extract::<&str>().map(|_| ())
+}
+
 const JSON_TYPE_ERROR: &str =
     "attribute value must be JSON-serializable (None, bool, int, float, str, list, tuple, or dict)";
 

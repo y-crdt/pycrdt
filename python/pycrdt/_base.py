@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterable,
     Literal,
     Type,
     Union,
@@ -24,7 +25,7 @@ from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from ._pycrdt import Doc as _Doc
-from ._pycrdt import SubdocChanges, Subscription
+from ._pycrdt import PrelimValue, SubdocChanges, Subscription
 from ._pycrdt import Transaction as _Transaction
 from ._sticky_index import Assoc, StickyIndex
 from ._transaction import ReadTransaction, Transaction
@@ -40,6 +41,29 @@ event_types: dict[Any, type[BaseEvent]] = {}
 def forbid_read_transaction(txn: Transaction):
     if isinstance(txn, ReadTransaction):
         raise RuntimeError("Read-only transaction cannot be used to modify document structure")
+
+
+def prepare_item(value: Any) -> Any:
+    """Convert plain values once and keep shared types and documents by reference."""
+    if isinstance(value, BaseType):
+        value._validate_as_item()
+        return value
+    if isinstance(value, BaseDoc):
+        return value
+    return PrelimValue(value)
+
+
+def unpack_item(value: Any) -> Any:
+    return value.to_py() if isinstance(value, PrelimValue) else value
+
+
+def validate_prelims(values: Iterable[Any], seen: set[int] | None = None) -> None:
+    """Check all pending shared types in one batch before inserting any of them."""
+    if seen is None:
+        seen = set()
+    for value in values:
+        if isinstance(value, BaseType):
+            value._validate_prelim(seen)
 
 
 class BaseDoc:
@@ -183,6 +207,7 @@ class BaseType(ABC):
     _prelim: Any | None
     _integrated: Any
     _type_name: str
+    _root_name: str | None = None
 
     def __init__(
         self,
@@ -219,6 +244,21 @@ class BaseType(ABC):
 
     def _forbid_read_transaction(self, txn: Transaction):
         forbid_read_transaction(txn)
+
+    def _validate_as_item(self) -> None:
+        """Override for shared types that cannot be inserted directly into a container."""
+
+    def _prelim_children(self) -> Iterable[Any]:
+        return ()
+
+    def _validate_prelim(self, seen: set[int]) -> None:
+        # A child may have been integrated elsewhere since construction.
+        if self.is_integrated:
+            raise ValueError(f"Cannot insert an integrated {type(self).__name__}")
+        if id(self) in seen:
+            raise ValueError(f"Cannot insert the same {type(self).__name__} twice")
+        seen.add(id(self))
+        validate_prelims(self._prelim_children(), seen)
 
     def _integrate(self, doc: Doc, integrated: Any) -> Any:
         prelim = self._prelim

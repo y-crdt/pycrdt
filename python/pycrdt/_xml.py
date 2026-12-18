@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterator, overload
 
-from ._base import BaseEvent, BaseType, base_types, event_types
+from ._base import BaseEvent, BaseType, base_types, event_types, validate_prelims
+from ._pycrdt import PrelimValue, check_str
 from ._pycrdt import XmlElement as _XmlElement
 from ._pycrdt import XmlEvent as _XmlEvent
 from ._pycrdt import XmlFragment as _XmlFragment
@@ -42,6 +43,27 @@ def _check_slice(value: Sized, key: slice) -> tuple[int, int]:
     else:
         stop = key.stop
     return start, stop
+
+
+def _copy_children(
+    children: Iterable[str | XmlElement | XmlText],
+) -> list[str | XmlElement | XmlText]:
+    result = list(children)
+    for child in result:
+        if isinstance(child, str):
+            check_str(child)
+        elif not isinstance(child, (XmlElement, XmlText)):
+            raise TypeError("XML children must be strings, XmlElement or XmlText")
+    validate_prelims(result)
+    return result
+
+
+def _prepare_attributes(attributes: Iterable[tuple[str, Any]]) -> list[tuple[str, PrelimValue]]:
+    result = []
+    for key, value in attributes:
+        check_str(key)
+        result.append((key, PrelimValue(value)))
+    return result
 
 
 class _XmlBaseMixin(BaseType):
@@ -84,6 +106,11 @@ class _XmlFragmentTraitMixin(_XmlBaseMixin):
 class _XmlTraitMixin(_XmlBaseMixin):
     _integrated: _XmlElement | _XmlText | None
 
+    def _validate_as_item(self) -> None:
+        raise TypeError(
+            f"Cannot insert an {type(self).__name__} directly. Wrap it in an XmlFragment first."
+        )
+
     @property
     def attributes(self) -> XmlAttributesView:
         """
@@ -93,21 +120,29 @@ class _XmlTraitMixin(_XmlBaseMixin):
 
 
 class XmlFragment(_XmlFragmentTraitMixin):
-    _prelim: list[XmlFragment | XmlElement | XmlText] | None
+    _prelim: list[str | XmlElement | XmlText] | None
     _integrated: _XmlFragment | None
 
     def __init__(
         self,
-        init: Iterable[XmlFragment | XmlElement | XmlText] | None = None,
+        init: Iterable[str | XmlElement | XmlText] | None = None,
         *,
         _doc: Doc | None = None,
         _integrated: _XmlFragment | None = None,
     ) -> None:
         super().__init__(
-            init=list(init) if init is not None else None,
+            init=_copy_children(init) if init is not None else None,
             _doc=_doc,
             _integrated=_integrated,
         )
+
+    def _prelim_children(self) -> Iterable[str | XmlElement | XmlText]:
+        return self._prelim or ()
+
+    @property
+    def prelim(self) -> list[str | XmlElement | XmlText] | None:
+        """Return a copy of the initial children, preserving their identities."""
+        return None if self._prelim is None else list(self._prelim)
 
     def to_py(self) -> None:
         raise ValueError("XmlFragment has no Python equivalent")
@@ -117,7 +152,7 @@ class XmlFragment(_XmlFragmentTraitMixin):
         assert doc._txn._txn is not None
         return doc._doc.get_or_insert_xml_fragment(doc._txn._txn, name)
 
-    def _init(self, value: list[XmlElement | str] | None) -> None:
+    def _init(self, value: list[str | XmlElement | XmlText] | None) -> None:
         if value is None:
             return
         for obj in value:
@@ -125,14 +160,14 @@ class XmlFragment(_XmlFragmentTraitMixin):
 
 
 class XmlElement(_XmlFragmentTraitMixin, _XmlTraitMixin):
-    _prelim: tuple[str, list[tuple[str, str]], list[str | XmlElement | XmlText]] | None
+    _prelim: tuple[str, list[tuple[str, PrelimValue]], list[str | XmlElement | XmlText]] | None
     _integrated: _XmlElement | None
 
     def __init__(
         self,
         tag: str | None = None,
-        attributes: dict[str, str] | Iterable[tuple[str, str]] | None = None,
-        contents: Iterable[XmlFragment | XmlElement | XmlText] | None = None,
+        attributes: dict[str, Any] | Iterable[tuple[str, Any]] | None = None,
+        contents: Iterable[str | XmlElement | XmlText] | None = None,
         *,
         _doc: Doc | None = None,
         _integrated: _XmlElement | None = None,
@@ -152,20 +187,24 @@ class XmlElement(_XmlFragmentTraitMixin, _XmlTraitMixin):
         if tag is None:
             raise ValueError("XmlElement: tag is required")
 
+        check_str(tag)
         if isinstance(attributes, dict):
-            init_attrs = list(attributes.items())
-        elif attributes is not None:
-            init_attrs = list(attributes)
-        else:
-            init_attrs = []
+            attributes = attributes.items()
+        attrs = _prepare_attributes(attributes) if attributes is not None else []
+        children = _copy_children(contents) if contents is not None else []
+        super().__init__(init=(tag, attrs, children))
 
-        super().__init__(
-            init=(
-                tag,
-                init_attrs,
-                list(contents) if contents is not None else [],
-            )
-        )
+    def _prelim_children(self) -> Iterable[str | XmlElement | XmlText]:
+        assert self._prelim is not None
+        return self._prelim[2]
+
+    @property
+    def prelim(self) -> tuple[str, list[tuple[str, Any]], list[str | XmlElement | XmlText]] | None:
+        """Copy the initial attributes and child list, preserving child identities."""
+        if self._prelim is None:
+            return None
+        tag, attrs, children = self._prelim
+        return tag, [(key, value.to_py()) for key, value in attrs], list(children)
 
     def to_py(self) -> None:
         raise ValueError("XmlElement has no Python equivalent")
@@ -174,7 +213,8 @@ class XmlElement(_XmlFragmentTraitMixin, _XmlTraitMixin):
         raise ValueError("Cannot get an XmlElement from a doc, get an XmlFragment instead")
 
     def _init(
-        self, value: tuple[str, list[tuple[str, str]], list[str | XmlElement | XmlText]] | None
+        self,
+        value: tuple[str, list[tuple[str, PrelimValue]], list[str | XmlElement | XmlText]] | None,
     ):
         assert value is not None
         _, attrs, contents = value
@@ -208,6 +248,8 @@ class XmlText(_XmlTraitMixin):
         _doc: Doc | None = None,
         _integrated: _XmlText | None = None,
     ) -> None:
+        if _integrated is None:
+            check_str(init)
         super().__init__(
             init=init,
             _doc=_doc,
@@ -263,6 +305,7 @@ class XmlText(_XmlTraitMixin):
         with self.doc.transaction() as txn:
             self._forbid_read_transaction(txn)
             _attrs = iter(attrs.items()) if attrs is not None else None
+            validate_prelims((value,))
             if isinstance(value, XmlElement) and value._prelim is not None:
                 assert txn._txn is not None
                 tag = value._prelim[0]
@@ -539,16 +582,14 @@ class XmlChildrenView:
             if isinstance(element, str):
                 integrated = self.inner.integrated.insert_str(txn._txn, index, element)
                 return XmlText(_doc=self.inner.doc, _integrated=integrated)
-            elif isinstance(element, XmlText):
-                if element._integrated is not None:
-                    raise ValueError("Cannot insert an integrated XmlText")
+            validate_prelims((element,))
+            if isinstance(element, XmlText):
                 integrated = self.inner.integrated.insert_str(txn._txn, index, element.prelim)
                 element._integrate(self.inner.doc, integrated)
                 return element
             elif isinstance(element, XmlElement):
-                if element._integrated is not None:
-                    raise ValueError("Cannot insert an integrated XmlElement")
-                prelim = element.prelim
+                prelim = element._prelim
+                assert prelim is not None
                 integrated = self.inner.integrated.insert_element_prelim(txn._txn, index, prelim[0])
                 element._integrate(self.inner.doc, integrated)
                 element._init(prelim)

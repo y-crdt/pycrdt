@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Generic,
     Iterable,
@@ -10,10 +11,20 @@ from typing import (
     overload,
 )
 
-from ._base import BaseDoc, BaseEvent, BaseType, Typed, base_types, event_types
+from ._base import (
+    BaseDoc,
+    BaseEvent,
+    BaseType,
+    Typed,
+    base_types,
+    event_types,
+    prepare_item,
+    unpack_item,
+    validate_prelims,
+)
 from ._pycrdt import Map as _Map
 from ._pycrdt import MapEvent as _MapEvent
-from ._pycrdt import Subscription
+from ._pycrdt import Subscription, check_str
 
 if TYPE_CHECKING:
     from ._doc import Doc
@@ -44,14 +55,25 @@ class Map(BaseType, Generic[T]):
         map1 = Map({"foo": 0, "bar": 3, "baz": map0})
         ```
 
+        The entries are copied, so changing the given `dict` afterwards has no effect.
+
         Args:
-            init: The list from which to initialize the array.
+            init: The `dict` from which to initialize the map.
+
+        Raises:
+            TypeError: A key or a value is not supported.
         """
+        if _integrated is None and init is not None:
+            init = prepare_items(init.items())
+            validate_prelims(init.values())
         super().__init__(
             init=init,
             _doc=_doc,
             _integrated=_integrated,
         )
+
+    def _prelim_children(self) -> Iterable[T]:
+        return self._prelim.values() if self._prelim is not None else ()
 
     def _init(self, value: dict[str, T] | None) -> None:
         if value is None:
@@ -105,6 +127,13 @@ class Map(BaseType, Generic[T]):
         with self.doc.transaction() as txn:
             return self.integrated.to_json(txn._txn)
 
+    @property
+    def prelim(self) -> dict[str, T] | None:
+        """Return a copy of the initial entries, preserving shared type and document references."""
+        if self._prelim is None:
+            return None
+        return {key: unpack_item(value) for key, value in self._prelim.items()}
+
     def to_py(self) -> dict[str, T] | None:
         """
         Recursively converts the map's items to Python objects, and
@@ -115,10 +144,9 @@ class Map(BaseType, Generic[T]):
             The map recursively converted to Python objects, or `None`.
         """
         if self._integrated is None:
-            if self._prelim is None:
+            py = self.prelim
+            if py is None:
                 return None
-            # copy the preliminary items, so that their shared types are not replaced
-            py = dict(self._prelim)
         else:
             py = dict(self)
         for key, val in py.items():
@@ -176,7 +204,11 @@ class Map(BaseType, Generic[T]):
         """
         if not isinstance(key, str):
             raise RuntimeError("Key must be of type string")
-        with self.doc.transaction():
+        with self.doc.transaction() as txn:
+            self._forbid_read_transaction(txn)
+            if isinstance(value, BaseType):
+                value._validate_as_item()
+                validate_prelims((value,))
             self._set(key, value)
 
     def __iter__(self) -> Iterable[str]:
@@ -306,10 +338,19 @@ class Map(BaseType, Generic[T]):
         """
         Sets entries in the map from all entries in the passed `dict`.
 
+        If an entry cannot be set, none is.
+
         Args:
             value: The `dict` from which to get the entries to update.
+
+        Raises:
+            TypeError: A key or a value is not supported.
         """
-        self._init(value)
+        with self.doc.transaction() as txn:
+            self._forbid_read_transaction(txn)
+            items = prepare_items(value.items())
+            validate_prelims(items.values())
+            self._init(items)
 
     def observe(self, callback: Callable[[MapEvent], None]) -> Subscription:
         """
@@ -319,6 +360,14 @@ class Map(BaseType, Generic[T]):
             callback: The callback to call with the [MapEvent][pycrdt.MapEvent].
         """
         return super().observe(cast(Callable[[BaseEvent], None], callback))
+
+
+def prepare_items(items: Iterable[tuple[Any, Any]]) -> dict[str, Any]:
+    prepared = {}
+    for key, value in items:
+        check_str(key)
+        prepared[key] = prepare_item(value)
+    return prepared
 
 
 class TypedMap(Typed):

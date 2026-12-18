@@ -1,10 +1,11 @@
 import json
 from functools import partial
+from types import MappingProxyType
 
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
 from anyio.abc import TaskStatus
-from pycrdt import Array, Doc, Map, Text
+from pycrdt import Array, Doc, Map, Text, XmlElement, XmlText
 
 pytestmark = pytest.mark.anyio
 
@@ -325,6 +326,101 @@ def test_unsupported_value(value, exception):
         map0["key"] = value
 
     assert map0.to_py() == {}
+
+
+@pytest.mark.parametrize(
+    "value,exception",
+    [
+        ({"key": object()}, TypeError),
+        ({"key": [1, object()]}, TypeError),
+        ({1: "val"}, TypeError),
+        ({"\ud800": "val"}, UnicodeEncodeError),
+    ],
+    ids=["unsupported", "nested-unsupported", "non-str-key", "surrogate-key"],
+)
+def test_init_unsupported_value(value, exception):
+    with pytest.raises(exception):
+        Map({"key0": 0, **value})
+
+
+@pytest.mark.parametrize("accessor", ["prelim", "to_py"])
+def test_preliminary_values_are_independent(accessor):
+    nested = Text("hello")
+    child = Map({"text": nested, "items": ([1],)})
+    assert child.prelim["text"] is nested
+    values = child.prelim if accessor == "prelim" else child.to_py()
+    values["items"][0].append(object())
+    values["extra"] = object()
+
+    doc = Doc({"map": Map()})
+    doc["map"].update({"first": 0, "child": child})
+    assert doc["map"].to_py() == {"first": 0, "child": {"text": "hello", "items": [[1]]}}
+    assert nested.is_integrated
+    assert child.prelim is None
+
+
+@pytest.mark.parametrize("node", [XmlElement("p"), XmlText("hello")])
+def test_reject_xml_node_before_insertion(node):
+    doc = Doc()
+    doc["map"] = map0 = Map({"a": 0})
+    events = []
+    map0.observe(events.append)
+    values = {"a": 1, "b": node}
+
+    with pytest.raises(TypeError, match="XmlFragment") as update_error:
+        map0.update(values)
+    with pytest.raises(TypeError) as assignment_error:
+        map0["a"] = node
+    assert str(assignment_error.value) == str(update_error.value)
+    assert map0.to_py() == {"a": 0}
+    assert events == []
+    with pytest.raises(TypeError, match="XmlFragment"):
+        Map(values)
+
+
+def test_init_copies_entries():
+    doc = Doc()
+    inner = [1]
+    entries = {"key0": inner}
+    map0 = Map(entries)
+    inner.append(object())
+    entries["key1"] = object()
+
+    doc["map0"] = map0
+
+    assert map0.to_py() == {"key0": [1]}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"key1": 1, "key2": object()},
+        {"key1": 1, 2: 3},
+        {"key1": 1, "\ud800": 2},
+        {"key1": 1, "key2": [1, object()]},
+    ],
+    ids=["unsupported", "non-str-key", "surrogate-key", "nested-unsupported"],
+)
+def test_update_unsupported_value(value):
+    doc = Doc()
+    doc["map0"] = map0 = Map({"key0": "val0"})
+    events = []
+    map0.observe(events.append)
+
+    with pytest.raises((TypeError, UnicodeEncodeError)):
+        map0.update(value)
+
+    assert map0.to_py() == {"key0": "val0"}
+    assert events == []
+
+
+def test_update_mapping():
+    doc = Doc()
+    doc["map0"] = map0 = Map()
+
+    map0.update(MappingProxyType({"key0": "val0"}))
+
+    assert map0.to_py() == {"key0": "val0"}
 
 
 def test_tuple_handling():

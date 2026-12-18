@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Iterator, cast
 
-from ._base import BaseEvent, BaseType, Sequence, base_types, event_types
-from ._pycrdt import Subscription
+from ._base import BaseEvent, BaseType, Sequence, base_types, event_types, validate_prelims
+from ._pycrdt import Subscription, check_str
 from ._pycrdt import Text as _Text
 from ._pycrdt import TextEvent as _TextEvent
 
@@ -34,7 +34,12 @@ class Text(Sequence):
 
         Args:
             init: The string from which to initialize the text.
+
+        Raises:
+            TypeError: The initial value is not a string.
         """
+        if _integrated is None and init is not None:
+            check_str(init)
         super().__init__(
             init=init,
             _doc=_doc,
@@ -270,6 +275,7 @@ class Text(Sequence):
             if isinstance(value, BaseType):
                 # shared type
                 assert txn._txn is not None
+                validate_prelims((value,))
                 self._do_and_integrate("insert", value, txn._txn, index, _attrs)
             else:
                 # primitive type

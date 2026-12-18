@@ -25,7 +25,7 @@ use yrs::{
 };
 
 use crate::subscription::Subscription;
-use crate::type_conversions::{events_into_py, py_to_any, py_to_attrs, EntryChangeWrapper, ToPython};
+use crate::type_conversions::{events_into_py, py_to_any, py_to_attrs, value_for_insert, EntryChangeWrapper, ToPython};
 use crate::transaction::Transaction;
 use crate::array::Array;
 use crate::map::Map;
@@ -165,7 +165,7 @@ macro_rules! impl_xml_methods {
                     name: &str,
                     value: Bound<'_, PyAny>,
                 ) -> PyResult<()> {
-                    let value = py_to_any(&value)?;
+                    let value = value_for_insert(&value)?;
                     let mut _t = txn.transaction()?;
                     let mut t = _t.as_mut().unwrap().as_mut();
                     self.$xinner
