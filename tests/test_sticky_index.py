@@ -200,13 +200,14 @@ def test_malformed_json_raises_value_error(data: dict):
 
 @pytest.mark.parametrize(("sequence_type", "value"), SEQUENCE_CASES)
 @pytest.mark.parametrize("assoc", [Assoc.AFTER, Assoc.BEFORE])
-def test_out_of_range_position_raises_value_error(sequence_type, value, assoc: Assoc):
+@pytest.mark.parametrize("index", [-1, 4, 2**32])
+def test_out_of_range_position_raises_value_error(sequence_type, value, assoc: Assoc, index: int):
     doc = Doc(client_id=1)
     sequence = sequence_type(value)
     doc["owner"] = sequence
 
     with pytest.raises(ValueError, match="Index out of range"):
-        sequence.sticky_index(4, assoc)
+        sequence.sticky_index(index, assoc)
 
 
 @pytest.mark.parametrize(("sequence_type", "value"), SEQUENCE_CASES)

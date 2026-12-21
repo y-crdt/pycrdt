@@ -132,6 +132,9 @@ class StickyIndex:
         Raises:
             ValueError: The index is outside the sequence.
         """
+        # Yrs uses unsigned 32-bit offsets. Reject values that would overflow PyO3 conversion.
+        if not 0 <= index < 2**32:
+            raise ValueError("Index out of range")
         with sequence.doc.transaction() as txn:
             self = cls(sequence.integrated.sticky_index(txn._txn, index, assoc), sequence)
             return self
