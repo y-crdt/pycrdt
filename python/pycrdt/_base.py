@@ -3,12 +3,12 @@ from __future__ import annotations
 import threading
 from abc import ABC, abstractmethod
 from functools import partial
-from inspect import signature
 from types import UnionType
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterable,
     Literal,
     Type,
     Union,
@@ -20,12 +20,12 @@ from typing import (
 )
 
 import anyio
-from anyio import BrokenResourceError, create_memory_object_stream
+from anyio import BrokenResourceError, WouldBlock, create_memory_object_stream
 from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 from ._pycrdt import Doc as _Doc
-from ._pycrdt import Subscription
+from ._pycrdt import PrelimValue, SubdocChanges, Subscription
 from ._pycrdt import Transaction as _Transaction
 from ._sticky_index import Assoc, StickyIndex
 from ._transaction import ReadTransaction, Transaction
@@ -43,11 +43,34 @@ def forbid_read_transaction(txn: Transaction):
         raise RuntimeError("Read-only transaction cannot be used to modify document structure")
 
 
+def prepare_item(value: Any) -> Any:
+    """Convert plain values once and keep shared types and documents by reference."""
+    if isinstance(value, BaseType):
+        value._validate_as_item()
+        return value
+    if isinstance(value, BaseDoc):
+        return value
+    return PrelimValue(value)
+
+
+def unpack_item(value: Any) -> Any:
+    return value.to_py() if isinstance(value, PrelimValue) else value
+
+
+def validate_prelims(values: Iterable[Any], seen: set[int] | None = None) -> None:
+    """Check all pending shared types in one batch before inserting any of them."""
+    if seen is None:
+        seen = set()
+    for value in values:
+        if isinstance(value, BaseType):
+            value._validate_prelim(seen)
+
+
 class BaseDoc:
     _doc: _Doc
     _twin_doc: BaseDoc | None
     _txn: Transaction | None
-    _exceptions: list[Exception]
+    _exceptions: list[BaseException]
     _txn_lock: threading.Lock
     _txn_async_lock: anyio.Lock
     _allow_multithreading: bool
@@ -55,6 +78,11 @@ class BaseDoc:
     _subscriptions: list[Subscription]
     _origins: dict[int, Any]
     _task_group: TaskGroup | None
+    _subdocs: dict[str, list[BaseDoc]]
+    _subdoc_nb: int
+    _new_subdocs: dict[int, BaseDoc]
+    _inserted_subdocs: list[BaseDoc]
+    _subdoc_changes: SubdocChanges | None
 
     def __init__(
         self,
@@ -80,6 +108,98 @@ class BaseDoc:
         self._origins = {}
         self._allow_multithreading = allow_multithreading
         self._task_group = None
+        self._subdocs = {}
+        self._subdoc_nb = 0
+        self._new_subdocs = {}
+        self._inserted_subdocs = []
+        self._subdoc_changes = None
+
+    def _get_subdoc(self, doc: _Doc) -> BaseDoc:
+        # A subdocument is always accessed through the same object, so that its transactions
+        # and observers are shared, and kept alive as long as it is in this document.
+        subdoc = self._find_subdoc(doc)
+        if subdoc is None:
+            doc_type = cast(Type[BaseDoc], base_types[_Doc])
+            subdoc = doc_type(doc=doc)
+            self._keep_subdoc(subdoc)
+        return subdoc
+
+    def _add_subdoc(self, subdoc: BaseDoc) -> None:
+        # called when the subdocument is inserted in this document
+        if self._find_subdoc(subdoc._doc) is None:
+            self._keep_subdoc(subdoc)
+            self._inserted_subdocs.append(subdoc)
+
+    def _find_subdoc(self, doc: _Doc) -> BaseDoc | None:
+        for subdoc in self._subdocs.get(doc.guid(), []):
+            if subdoc._doc.is_same(doc):
+                return subdoc
+        return None
+
+    def _keep_subdoc(self, subdoc: BaseDoc) -> None:
+        self._subdocs.setdefault(subdoc._doc.guid(), []).append(subdoc)
+        self._subdoc_nb += 1
+        self._new_subdocs[id(subdoc)] = subdoc
+
+    def _forget_subdoc(self, doc: _Doc, evicted: list[BaseDoc]) -> None:
+        guid = doc.guid()
+        subdocs = self._subdocs.get(guid, [])
+        for index, subdoc in enumerate(subdocs):
+            if subdoc._doc.is_same(doc):
+                evicted.append(subdoc)
+                del subdocs[index]
+                if not subdocs:
+                    del self._subdocs[guid]
+                self._subdoc_nb -= 1
+                self._new_subdocs.pop(id(subdoc), None)
+                return
+
+    def _forget_removed_subdocs(self, evicted: list[BaseDoc]) -> None:
+        # Called after a commit, while holding the transaction lock. Yrs destroys
+        # the subdocuments that are removed, with their observers.
+        inserted = self._inserted_subdocs
+        if inserted:
+            self._inserted_subdocs = []
+        if self._subdoc_changes is None:
+            if not self._new_subdocs:
+                return
+            # The changes are tracked from the first kept subdocument. The changes that
+            # were committed before cannot be known, so check the subdocuments instead.
+            self._subdoc_changes = self._doc.track_subdocs()
+            if self._subdoc_changes is not None:
+                self._check_new_subdocs(evicted)
+            return
+        changes = self._subdoc_changes.take()
+        if changes is not None:
+            added, removed = changes
+            for doc in removed:
+                self._forget_subdoc(doc, evicted)
+            for doc in added:
+                subdoc = self._find_subdoc(doc)
+                if subdoc is not None:
+                    self._new_subdocs.pop(id(subdoc), None)
+        for subdoc in inserted:
+            if id(subdoc) in self._new_subdocs:
+                # inserted and removed in the same transaction
+                self._forget_subdoc(subdoc._doc, evicted)
+        # The other new subdocuments were accessed, which happens when they were already in
+        # this document, unless they were also added and removed by the same transaction.
+        # Check them when there are as many as the other kept subdocuments, so that each
+        # subdocument of this document is checked a constant number of times on average.
+        new_nb = len(self._new_subdocs)
+        if new_nb and new_nb >= self._subdoc_nb - new_nb:
+            self._check_new_subdocs(evicted)
+
+    def _check_new_subdocs(self, evicted: list[BaseDoc]) -> None:
+        subdocs = list(self._new_subdocs.values())
+        found = self._doc.contains_subdocs([subdoc._doc for subdoc in subdocs])
+        if found is None:  # pragma: no cover
+            # a transaction is in progress outside of the transaction lock, check them later
+            return
+        for subdoc, in_doc in zip(subdocs, found):
+            if not in_doc:
+                self._forget_subdoc(subdoc._doc, evicted)
+        self._new_subdocs.clear()
 
 
 class BaseType(ABC):
@@ -87,7 +207,7 @@ class BaseType(ABC):
     _prelim: Any | None
     _integrated: Any
     _type_name: str
-    _subscriptions: list[Subscription]
+    _root_name: str | None = None
 
     def __init__(
         self,
@@ -97,7 +217,6 @@ class BaseType(ABC):
         _integrated: Any = None,
     ) -> None:
         self._type_name = self.__class__.__name__.lower()
-        self._subscriptions = []
         self._send_streams: dict[bool, set[MemoryObjectSendStream[BaseEvent | list[BaseEvent]]]] = {
             False: set(),
             True: set(),
@@ -126,6 +245,21 @@ class BaseType(ABC):
     def _forbid_read_transaction(self, txn: Transaction):
         forbid_read_transaction(txn)
 
+    def _validate_as_item(self) -> None:
+        """Override for shared types that cannot be inserted directly into a container."""
+
+    def _prelim_children(self) -> Iterable[Any]:
+        return ()
+
+    def _validate_prelim(self, seen: set[int]) -> None:
+        # A child may have been integrated elsewhere since construction.
+        if self.is_integrated:
+            raise ValueError(f"Cannot insert an integrated {type(self).__name__}")
+        if id(self) in seen:
+            raise ValueError(f"Cannot insert the same {type(self).__name__} twice")
+        seen.add(id(self))
+        validate_prelims(self._prelim_children(), seen)
+
     def _integrate(self, doc: Doc, integrated: Any) -> Any:
         prelim = self._prelim
         self._doc = doc
@@ -144,8 +278,7 @@ class BaseType(ABC):
         for k, v in base_types.items():
             if isinstance(obj, k):
                 if issubclass(v, BaseDoc):
-                    # create a BaseDoc
-                    return v(doc=obj)
+                    return self.doc._get_subdoc(obj)
                 # create a BaseType
                 return v(_doc=self.doc, _integrated=obj)
         # that was a primitive value, just return it
@@ -186,10 +319,9 @@ class BaseType(ABC):
         return self._type_name
 
     def observe(self, callback: Callable[[BaseEvent], None]) -> Subscription:
-        param_nb = len(signature(callback).parameters)
-        _callback = partial(observe_callback, callback, self.doc, param_nb)
+        _callback = partial(observe_callback, callback, self.doc)
         subscription = self.integrated.observe(_callback)
-        self._subscriptions.append(subscription)
+        self.doc._subscriptions.append(subscription)
         return subscription
 
     def observe_deep(self, callback: Callable[[list[BaseEvent]], None]) -> Subscription:
@@ -199,10 +331,9 @@ class BaseType(ABC):
         Args:
             callback: The callback to call with the list of events.
         """
-        param_nb = len(signature(callback).parameters)
-        _callback = partial(observe_deep_callback, callback, self.doc, param_nb)
+        _callback = partial(observe_deep_callback, callback, self.doc)
         subscription = self.integrated.observe_deep(_callback)
-        self._subscriptions.append(subscription)
+        self.doc._subscriptions.append(subscription)
         return subscription
 
     def unobserve(self, subscription: Subscription) -> None:
@@ -212,7 +343,7 @@ class BaseType(ABC):
         Args:
             subscription: The subscription to unregister.
         """
-        self._subscriptions.remove(subscription)
+        self.doc._subscriptions.remove(subscription)
         subscription.drop()
 
     @overload
@@ -267,17 +398,23 @@ class BaseType(ABC):
 
     def _send_event(self, deep: bool, event: BaseEvent | list[BaseEvent]):
         to_remove: list[MemoryObjectSendStream[BaseEvent | list[BaseEvent]]] = []
+        would_block: WouldBlock | None = None
         send_streams = self._send_streams[deep]
         for send_stream in send_streams:
             try:
                 send_stream.send_nowait(event)
             except BrokenResourceError:
                 to_remove.append(send_stream)
+            except WouldBlock as exc:
+                # a full buffer must not prevent sending the event to the other streams
+                would_block = exc
         for send_stream in to_remove:
             send_stream.close()
             send_streams.remove(send_stream)
         if not send_streams:
             self.unobserve(self._event_subscription[deep])
+        if would_block is not None:
+            raise would_block
 
 
 class Sequence(BaseType):
@@ -299,25 +436,22 @@ class Sequence(BaseType):
 
 
 def observe_callback(
-    callback: Callable[[], None] | Callable[[Any], None] | Callable[[Any, ReadTransaction], None],
+    callback: Callable[[Any], None],
     doc: Doc,
-    param_nb: int,
     event: Any,
 ):
     with doc._read_transaction(event.transaction) as txn:
         _event = event_types[type(event)](event, doc)
         _event.transaction = txn
-        params = (_event, txn)
         try:
-            callback(*params[:param_nb])  # type: ignore[arg-type]
+            callback(_event)
         except Exception as exc:
             doc._exceptions.append(exc)
 
 
 def observe_deep_callback(
-    callback: Callable[[], None] | Callable[[Any], None] | Callable[[Any, ReadTransaction], None],
+    callback: Callable[[list[Any]], None],
     doc: Doc,
-    param_nb: int,
     events: list[Any],
 ):
     with doc._read_transaction(events[0].transaction) as txn:
@@ -325,9 +459,8 @@ def observe_deep_callback(
             _event = event_types[type(event)](event, doc)
             _event.transaction = txn
             events[idx] = _event
-        params = (events, txn)
         try:
-            callback(*params[:param_nb])  # type: ignore[arg-type]
+            callback(events)
         except Exception as exc:
             doc._exceptions.append(exc)
 
@@ -363,8 +496,7 @@ def process_event(value: Any, doc: Doc) -> Any:
         val_type = type(value)
         if val_type in base_types:
             if val_type is _Doc:
-                doc_type: type[BaseDoc] = cast(Type[BaseDoc], base_types[val_type])
-                value = doc_type(doc=value)
+                value = doc._get_subdoc(value)
             else:
                 base_type = cast(Type[BaseType], base_types[val_type])
                 value = base_type(_integrated=value, _doc=doc)
@@ -388,9 +520,14 @@ class Typed:
             if key not in annotations:
                 raise AttributeError(f'"{type(self).mro()[0]}" has no attribute "{key}"')
             expected_type = annotations[key]
+            try:
+                value = self._[key]
+            except KeyError:
+                # getattr() and hasattr() expect an AttributeError
+                raise AttributeError(f'"{type(self).mro()[0]}" has no attribute "{key}"') from None
             if hasattr(expected_type, "mro") and Typed in expected_type.mro():
-                return expected_type(self._[key])
-            return self._[key]
+                return expected_type(value)
+            return value
 
         def __setattr__(self, key: str, value: Any) -> None:
             if key == "_":

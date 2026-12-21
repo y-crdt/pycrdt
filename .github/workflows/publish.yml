@@ -28,10 +28,14 @@ jobs:
       - name: Build wheels - universal2
         uses: PyO3/maturin-action@v1
         with:
-          args: --release --target universal2-apple-darwin --out dist -i 3.10 3.11 3.12 3.13 3.14 pypy3.11
+          args: --release --features pyo3/abi3-py311 --target universal2-apple-darwin --out dist -i 3.11
+      - name: Build PyPy wheel - universal2
+        uses: PyO3/maturin-action@v1
+        with:
+          args: --release --target universal2-apple-darwin --out dist -i pypy3.11
       - name: Test built wheel - universal2
         run: |
-          pip install pytest "pydantic>=2.5.2,<3" "anyio>=4.4.0,<5" "trio>=0.25.1,<0.32" "exceptiongroup; python_version<'3.11'"
+          pip install pytest "pydantic>=2.5.2,<3" "anyio>=4.14.0,<5" "trio>=0.25.1,<0.32"
           pip install pycrdt --no-deps --no-index --find-links dist --force-reinstall
           pytest --ignore tests/test_types.py
       - name: Upload wheels
@@ -41,32 +45,30 @@ jobs:
           path: dist
 
   windows:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.platform.runner }}
     name: windows (${{ matrix.platform.target }})
     strategy:
       matrix:
         platform:
-          - target: x64
-            interpreter: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-          - target: x86
-            interpreter: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+          - runner: windows-latest
+            target: x64
+          - runner: windows-11-arm
+            target: aarch64
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: |
-            ${{ join(matrix.platform.interpreter, '
-            ') }}
-          architecture: ${{ matrix.platform.target }}
+          python-version: "3.11"
+          allow-prereleases: true
       - uses: dtolnay/rust-toolchain@stable
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist -i ${{ join(matrix.platform.interpreter, ' ') }}
+          args: --release --features pyo3/abi3-py311 --out dist -i 3.11
       - name: Test built wheel
         run: |
-          pip install pytest "pydantic>=2.5.2,<3" "anyio>=4.4.0,<5" "trio>=0.25.1,<0.32" "exceptiongroup; python_version<'3.11'"
+          pip install pytest "pydantic>=2.5.2,<3" "anyio>=4.14.0,<5" "trio>=0.25.1,<0.32"
           pip install pycrdt --no-deps --no-index --find-links dist --force-reinstall
           pytest --ignore tests/test_types.py
       - name: Upload wheels
@@ -79,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        target: [x86_64, i686]
+        target: [x86_64]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -87,7 +89,6 @@ jobs:
           python-version: "3.11"
           architecture: x64
       - name: Build sdist
-        if: ${{ matrix.target == 'x86_64' }}
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
@@ -98,11 +99,17 @@ jobs:
           rust-toolchain: stable
           target: ${{ matrix.target }}
           manylinux: auto
-          args: --release --out dist -i 3.10 3.11 3.12 3.13 3.14 pypy3.11
+          args: --release --features pyo3/abi3-py311 --out dist -i 3.11
+      - name: Build PyPy wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: stable
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --out dist -i pypy3.11
       - name: Test built wheel
-        if: matrix.target == 'x86_64'
         run: |
-          pip install pytest "pydantic>=2.5.2,<3" "anyio>=4.4.0,<5" "trio>=0.25.1,<0.32" "exceptiongroup; python_version<'3.11'"
+          pip install pytest "pydantic>=2.5.2,<3" "anyio>=4.14.0,<5" "trio>=0.25.1,<0.32"
           pip install pycrdt --no-deps --no-index --find-links dist --force-reinstall
           pytest --ignore tests/test_types.py
       - name: Upload wheels
@@ -115,7 +122,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        target: [aarch64, armv7, s390x, ppc64le]
+        target: [aarch64, s390x, ppc64le]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -127,20 +134,27 @@ jobs:
           rust-toolchain: stable
           target: ${{ matrix.target }}
           manylinux: auto
-          args: --release --out dist -i 3.10 3.11 3.12 3.13 3.14 pypy3.11
+          args: --release --features pyo3/abi3-py311 --out dist -i 3.11
+      - name: Build PyPy wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: stable
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --out dist -i pypy3.11
 
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.3
         name: Test built wheel
         with:
           arch: ${{ matrix.target }}
-          distro: ubuntu22.04
+          distro: ubuntu24.04
           githubToken: ${{ github.token }}
           install: |
             apt-get update
             apt-get install -y --no-install-recommends python3 python3-pip
-            pip3 install -U pip pytest "pydantic>=2.5.2,<3" "anyio>=4.4.0,<5" "trio>=0.25.1,<0.32" "exceptiongroup; python_version<'3.11'"
+            pip3 install --break-system-packages -U pytest "pydantic>=2.5.2,<3" "anyio>=4.14.0,<5" "trio>=0.25.1,<0.32"
           run: |
-            pip3 install pycrdt --no-deps --no-index --find-links dist/ --force-reinstall
+            pip3 install --break-system-packages pycrdt --no-deps --no-index --find-links dist/ --force-reinstall
             pytest --ignore tests/test_types.py
 
       - name: Upload wheels
@@ -155,7 +169,6 @@ jobs:
       matrix:
         target:
           - x86_64-unknown-linux-musl
-          - i686-unknown-linux-musl
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -168,13 +181,12 @@ jobs:
           rust-toolchain: stable
           target: ${{ matrix.target }}
           manylinux: musllinux_1_2
-          args: --release --out dist -i 3.10 3.11 3.12 3.13 3.14
+          args: --release --features pyo3/abi3-py311 --out dist -i 3.11
       - name: Test built wheel
-        if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           docker run --rm -v "$(pwd):/workspace" -w /workspace alpine:latest sh -c "
             apk add --no-cache python3 py3-pip &&
-            pip3 install --break-system-packages -U pip pytest 'pydantic>=2.5.2,<3' 'anyio>=4.4.0,<5' 'trio>=0.25.1,<0.32' &&
+            pip3 install --break-system-packages -U pip pytest 'pydantic>=2.5.2,<3' 'anyio>=4.14.0,<5' 'trio>=0.25.1,<0.32' &&
             pip3 install --break-system-packages pycrdt --no-deps --no-index --find-links dist/ --force-reinstall &&
             pytest --ignore tests/test_types.py
           "
@@ -191,8 +203,6 @@ jobs:
         platform:
           - target: aarch64-unknown-linux-musl
             arch: aarch64
-          - target: armv7-unknown-linux-musleabihf
-            arch: armv7
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -204,9 +214,9 @@ jobs:
           rust-toolchain: stable
           target: ${{ matrix.platform.target }}
           manylinux: musllinux_1_2
-          args: --release --out dist -i 3.10 3.11 3.12 3.13 3.14
+          args: --release --features pyo3/abi3-py311 --out dist -i 3.11
 
-      - uses: uraimo/run-on-arch-action@v3.2.0
+      - uses: uraimo/run-on-arch-action@v3.3
         name: Test built wheel
         with:
           arch: ${{ matrix.platform.arch }}
@@ -214,7 +224,7 @@ jobs:
           githubToken: ${{ github.token }}
           install: |
             apk add --no-cache python3 py3-pip
-            pip3 install --break-system-packages -U pip pytest "pydantic>=2.5.2,<3" "anyio>=4.4.0,<5" "trio>=0.25.1,<0.32"
+            pip3 install --break-system-packages -U pip pytest "pydantic>=2.5.2,<3" "anyio>=4.14.0,<5" "trio>=0.25.1,<0.32"
           run: |
             pip3 install --break-system-packages pycrdt --no-deps --no-index --find-links dist/ --force-reinstall
             pytest --ignore tests/test_types.py
@@ -224,6 +234,12 @@ jobs:
         with:
           name: wheels-musllinux-cross-${{ matrix.platform.target }}
           path: dist
+
+  abi3-tests:
+    needs: [macos, windows, linux]
+    uses: ./.github/workflows/abi3.yml
+    with:
+      release-artifacts: true
 
   pypi-release:
     name: Publish to PyPI
@@ -235,6 +251,7 @@ jobs:
       - linux-cross
       - musllinux
       - musllinux-cross
+      - abi3-tests
     environment: release
     permissions:
       id-token: write
@@ -243,6 +260,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Audit all CPython stable-ABI wheels
+        run: |
+          python -m pip install abi3audit
+          abi3audit --strict dist/*-cp311-abi3-*.whl
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   github-release:

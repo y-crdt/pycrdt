@@ -1,10 +1,11 @@
 import json
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
 from anyio.abc import TaskStatus
-from pycrdt import Array, Assoc, Doc, Map, StickyIndex, Text
+from pycrdt import Array, Assoc, Doc, Map, StickyIndex, Text, XmlElement, XmlText
 
 pytestmark = pytest.mark.anyio
 
@@ -232,12 +233,298 @@ def test_api():
     assert array.to_py() is None
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        slice(-2, None),
+        slice(None, -1),
+        slice(-4, -1),
+        slice(2, 100),
+        slice(100, None),
+        slice(3, 1),
+        slice(None, None, 2),
+        slice(None, None, -1),
+        slice(4, 0, -2),
+    ],
+    ids=repr,
+)
+@pytest.mark.parametrize("ref", [[], [0, 1, 2, 3, 4]], ids=["empty", "nonempty"])
+def test_get_slice(key: slice, ref: list[int]):
+    doc = Doc()
+    doc["array"] = array = Array(ref)
+
+    assert array[key] == ref[key]
+
+
+@pytest.mark.parametrize("values", [[], [0, 1, 2, 3, 4]], ids=["empty", "nonempty"])
+def test_get_slice_zero_step(values: list[int]):
+    doc = Doc()
+    doc["array"] = array = Array(values)
+
+    with pytest.raises(ValueError, match="slice step cannot be zero"):
+        array[::0]
+
+    assert array.to_py() == values
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        slice(2, 100),
+        slice(5, None),
+        slice(100, None),
+        slice(3, 1),
+    ],
+    ids=repr,
+)
+@pytest.mark.parametrize("ref", [[], [0, 1, 2, 3, 4]], ids=["empty", "nonempty"])
+def test_del_slice_out_of_range(key: slice, ref: list[int]):
+    ref = ref.copy()
+    doc = Doc()
+    doc["array"] = array = Array(ref)
+
+    del array[key]
+    del ref[key]
+    assert array.to_py() == ref
+
+
+@pytest.mark.parametrize("action", ["append", "replace"])
+@pytest.mark.parametrize(
+    "value,exception",
+    [(2**63, OverflowError), ([object()], TypeError)],
+    ids=["too-large-int", "nested-unsupported"],
+)
+def test_unsupported_value(action, value, exception):
+    doc = Doc()
+    doc["array"] = array = Array([0])
+
+    with pytest.raises(exception):
+        if action == "append":
+            array.append(value)
+        else:
+            array[0] = value
+
+    assert array.to_py() == [0]
+
+
+UNSUPPORTED_VALUES = [
+    (2**63, OverflowError),
+    ("\ud800", UnicodeEncodeError),
+    ({1: "val"}, TypeError),
+    ({"\ud800": "val"}, UnicodeEncodeError),
+    (object(), TypeError),
+    ([1, object()], TypeError),
+    ((1, object()), TypeError),
+    ({"key": {1, 2}}, TypeError),
+]
+UNSUPPORTED_IDS = [
+    "too-large-int",
+    "surrogate-str",
+    "non-str-key",
+    "surrogate-key",
+    "unsupported",
+    "nested-in-list",
+    "nested-in-tuple",
+    "nested-in-dict",
+]
+
+
+@pytest.mark.parametrize("value,exception", UNSUPPORTED_VALUES, ids=UNSUPPORTED_IDS)
+def test_init_unsupported_value(value, exception):
+    with pytest.raises(exception):
+        Array([0, value])
+
+
+def test_init_not_iterable():
+    with pytest.raises(TypeError):
+        Array(1)
+
+
+@pytest.mark.parametrize(
+    "insert",
+    [
+        lambda array: array.extend([1, object(), 3]),
+        lambda array: array.extend(value for value in [1, object()]),
+        lambda array: array.extend([1, "\ud800"]),
+        lambda array: array.__setitem__(slice(1, 1), [1, [2, object()]]),
+        lambda array: array.__radd__([1, object()]),
+    ],
+    ids=["extend", "extend-iterator", "surrogate", "setitem-slice", "radd"],
+)
+def test_unsupported_item_inserts_nothing(insert):
+    doc = Doc()
+    doc["array"] = array = Array([0])
+    events = []
+    array.observe(events.append)
+
+    with pytest.raises((TypeError, UnicodeEncodeError)):
+        insert(array)
+
+    assert array.to_py() == [0]
+    assert events == []
+
+
+@pytest.mark.parametrize("node", [XmlElement("p"), XmlText("hello")])
+def test_reject_xml_node_before_insertion(node):
+    doc = Doc()
+    doc["array"] = array = Array([0])
+    events = []
+    array.observe(events.append)
+    values = [1, node]
+
+    with pytest.raises(TypeError, match="XmlFragment"):
+        array.extend(values)
+    assert array.to_py() == [0]
+    assert events == []
+    with pytest.raises(TypeError, match="XmlFragment"):
+        Array(values)
+
+
+def test_init_copies_items():
+    doc = Doc()
+    inner_list = [1]
+    inner_dict = {"key": [2]}
+    data = bytearray(b"a")
+    items = [inner_list, (inner_dict,), data]
+    nested = Array([3])
+    array = Array([*items, nested])
+    items.append(4)
+    inner_list.append(object())
+    inner_dict["key"].append(object())
+    inner_dict[1] = 5
+    data[0] = ord("b")
+
+    doc["array"] = array
+
+    assert array.to_py()[:3] == [[1], [{"key": [2]}], b"a"]
+    # shared types are not copied, so that they are integrated
+    assert nested.is_integrated
+    assert array.to_py()[3] == [3]
+
+
+@pytest.mark.parametrize("accessor", ["prelim", "to_py"])
+def test_preliminary_values_are_independent(accessor):
+    nested = Text("hello")
+    child = Array([nested, {"items": [1], "data": bytearray(b"a")}])
+    assert child.prelim[0] is nested
+    values = child.prelim if accessor == "prelim" else child.to_py()
+    values[1]["items"].append(object())
+    values[1]["data"][0] = ord("b")
+    values.append(object())
+
+    doc = Doc({"array": Array()})
+    doc["array"].extend([0, child])
+    assert doc["array"].to_py() == [0, ["hello", {"items": [1], "data": b"a"}]]
+    assert nested.is_integrated
+    assert child.prelim is None
+
+
+def test_init_iterator():
+    doc = Doc()
+    values = iter([1, 2])
+
+    array = Array(values)
+    consumed = next(values, None) is None
+    doc["array"] = array
+
+    assert consumed
+    assert array.to_py() == [1, 2]
+
+
+def test_extend_iterator():
+    doc = Doc()
+    doc["array"] = array = Array([0])
+
+    # the items are produced before any is inserted
+    array.extend(len(array) for _ in range(2))
+
+    assert array.to_py() == [0, 1, 1]
+
+
+def test_extend_iterator_reusing_mutable_item():
+    doc = Doc()
+    doc["array"] = array = Array()
+
+    def items():
+        item = [1]
+        yield item
+        item[0] = 2
+        yield item
+
+    array.extend(items())
+    assert array.to_py() == [[1], [2]]
+
+
+def test_read_transaction_rejects_writes_before_inspecting_values():
+    doc = Doc()
+    doc["array"] = array = Array([0])
+    doc["map"] = map0 = Map()
+    doc["text"] = text = Text()
+    items = iter([1])
+    mapping = Mock(spec=dict)
+    called = False
+
+    def callback(event):
+        nonlocal called
+        called = True
+        with pytest.raises(RuntimeError, match="Read-only transaction"):
+            array[99] = 1
+        with pytest.raises(RuntimeError, match="Read-only transaction"):
+            array[0:0] = items
+        for insert in (
+            lambda: array.extend([1, object()]),
+            lambda: map0.update({"key": object()}),
+            lambda: array.extend([]),
+            lambda: map0.update({}),
+            lambda: map0.update(mapping),
+        ):
+            with pytest.raises(RuntimeError, match="Read-only transaction"):
+                insert()
+
+    sub = text.observe(callback)  # noqa: F841
+    text += "a"
+
+    assert called
+    assert next(items) == 1
+    mapping.items.assert_not_called()
+
+
+def test_getitem_wrong_type():
+    doc = Doc()
+    doc["array"] = array = Array([0, 1])
+
+    with pytest.raises(TypeError) as excinfo:
+        array["a"]
+
+    assert str(excinfo.value) == "Array indices must be integers or slices, not str"
+
+
 def test_to_py():
     doc = Doc()
     submap = Map({"foo": "bar"})
     subarray = Array([1, submap])
     doc["array"] = array = Array([0, subarray])
     assert array.to_py() == [0, [1, {"foo": "bar"}]]
+
+
+def test_prelim_to_py():
+    nested_text = Text("bar")
+    nested_items = [nested_text]
+    items = [Text("foo"), Array([0]), Map({"key": Array(nested_items)})]
+    array = Array(items)
+
+    for _ in range(2):
+        assert array.to_py() == ["foo", [0], {"key": ["bar"]}]
+    assert isinstance(items[0], Text)
+    assert nested_items[0] is nested_text
+    doc = Doc()
+    doc["array"] = array
+    assert isinstance(array[0], Text)
+    assert isinstance(array[1], Array)
+    assert isinstance(array[2], Map)
+    assert isinstance(array[2]["key"], Array)
+    assert isinstance(array[2]["key"][0], Text)
+    assert str(array[2]["key"][0]) == "bar"
 
 
 async def test_iterate_events():
@@ -282,6 +569,12 @@ async def test_iterate_events():
         await done_event.wait()
         array1.append("bye.")
 
+    # Shared-type event streams detach closed receivers on the next change.
+    # Close any remaining senders before discarding the observed array.
+    for send_streams in array0._send_streams.values():
+        for send_stream in send_streams:
+            send_stream.close()
+
     assert len(deltas) == 2
     assert deltas[0] == [{"insert": ["Hello"]}]
     assert paths[0] == []
@@ -322,6 +615,21 @@ def test_sticky_index(serialize: str):
     assert array1.to_py() in (first + second, second + first)
     new_idx = sticky_index.get_index()
     assert array1[new_idx] == "*"
+
+
+def test_sticky_index_in_observer():
+    doc = Doc()
+    array = doc.get("array", type=Array)
+    sticky_indices = []
+
+    def callback(event):
+        sticky_indices.append(array.sticky_index(1, Assoc.AFTER))
+
+    sub = array.observe(callback)  # noqa: F841
+    array += ["a", "b"]
+    array.insert(0, "x")
+
+    assert array[sticky_indices[0].get_index()] == "b"
 
 
 def test_observer_exceptions():

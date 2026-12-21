@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from functools import partial
 from inspect import iscoroutinefunction
 from typing import (
@@ -11,6 +10,7 @@ from typing import (
     Generic,
     Iterable,
     Literal,
+    Never,
     Type,
     TypeVar,
     Union,
@@ -18,19 +18,15 @@ from typing import (
     overload,
 )
 
-from anyio import BrokenResourceError, create_memory_object_stream
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+from anyio import BrokenResourceError, ClosedResourceError, WouldBlock, create_memory_object_stream
+from anyio.streams.memory import MemoryObjectSendStream
 
-if sys.version_info >= (3, 11):
-    from typing import Never
-else:  # pragma: no cover
-    from typing_extensions import Never
-
-from ._base import BaseDoc, BaseType, Typed, base_types, forbid_read_transaction
+from ._base import BaseDoc, BaseType, Typed, base_types, forbid_read_transaction, validate_prelims
 from ._pycrdt import Doc as _Doc
 from ._pycrdt import SubdocsEvent, Subscription, TransactionEvent
 from ._pycrdt import Transaction as _Transaction
 from ._snapshot import Snapshot
+from ._stream import UnsubscribableStream, _with_unsubscribe
 from ._transaction import NewTransaction, ReadTransaction, Transaction
 
 T = TypeVar("T", bound=BaseType)
@@ -77,10 +73,11 @@ class Doc(BaseDoc, Generic[T]):
             Model=Model,
             allow_multithreading=allow_multithreading,
         )
+        validate_prelims(init.values())
         for k, v in init.items():
             self[k] = v
         if Model is not None:
-            self._twin_doc = Doc(init)
+            self._twin_doc = self._model_copy()
         self._send_streams: dict[
             bool, set[MemoryObjectSendStream[TransactionEvent | SubdocsEvent]]
         ] = {False: set(), True: set()}
@@ -192,6 +189,12 @@ class Doc(BaseDoc, Generic[T]):
             assert txn._txn is not None
             return self._doc.get_update(txn._txn, state)
 
+    def _model_copy(self) -> Doc:
+        """Give model validation independent root wrappers and the current CRDT state."""
+        twin = Doc({key: type(value)() for key, value in self.items() if value is not None})
+        twin.apply_update(self.get_update())
+        return twin
+
     def apply_update(self, update: bytes) -> None:
         """
         Args:
@@ -204,7 +207,7 @@ class Doc(BaseDoc, Generic[T]):
             try:
                 self._Model(**d)
             except Exception as e:
-                self._twin_doc = Doc(dict(self))
+                self._twin_doc = self._model_copy()
                 raise e
         with self.transaction() as txn:
             forbid_read_transaction(txn)
@@ -219,9 +222,13 @@ class Doc(BaseDoc, Generic[T]):
             snapshot: The Snapshot to restore to.
             doc: The original Doc to use for options/state.
         Returns:
-            A new Doc instance restored to the snapshot state.
+            A new Doc instance restored to the snapshot state, with a new client ID.
+        Raises:
+            ValueError: The original Doc was not created with `skip_gc=True`.
         """
-        new_doc = _Doc.from_snapshot(snapshot._snapshot, doc._doc)
+        with doc.transaction() as txn:
+            assert txn._txn is not None
+            new_doc = _Doc.from_snapshot(snapshot._snapshot, doc._doc, txn._txn)
         return Doc(doc=new_doc)
 
     def __setitem__(self, key: str, value: T) -> None:
@@ -242,8 +249,13 @@ class Doc(BaseDoc, Generic[T]):
             raise RuntimeError("Key must be of type string")
         with self.transaction() as txn:
             forbid_read_transaction(txn)
+            # Augmented assignment writes the mutated root back to the same key.
+            if value._doc is self and value._root_name == key:
+                return
+            validate_prelims((value,))
             integrated = value._get_or_insert(key, self)
             prelim = value._integrate(self, integrated)
+            value._root_name = key
             value._init(prelim)
 
     def __getitem__(self, key: str) -> T:
@@ -309,14 +321,15 @@ class Doc(BaseDoc, Generic[T]):
     def _roots(self) -> dict[str, T]:
         with self.transaction() as txn:
             assert txn._txn is not None
-            return {
-                key: (
-                    None
-                    if val is None
-                    else cast(Type[T], base_types[type(val)])(_integrated=val, _doc=self)
-                )
-                for key, val in self._doc.roots(txn._txn).items()
-            }
+            roots = {}
+            for key, val in self._doc.roots(txn._txn).items():
+                if val is None:
+                    roots[key] = None
+                else:
+                    root = cast(Type[T], base_types[type(val)])(_integrated=val, _doc=self)
+                    root._root_name = key
+                    roots[key] = root
+            return roots
 
     def observe(
         self,
@@ -329,6 +342,9 @@ class Doc(BaseDoc, Generic[T]):
         Args:
             callback: The callback to call with the [TransactionEvent][pycrdt.TransactionEvent].
                 If the callback is async, async transactions must be used.
+
+        Raises:
+            RuntimeError: A transaction is in progress on the document.
 
         Returns:
             The subscription that can be used to [unobserve()][pycrdt.Doc.unobserve].
@@ -362,6 +378,9 @@ class Doc(BaseDoc, Generic[T]):
         Args:
             callback: The callback to call with the [SubdocsEvent][pycrdt.SubdocsEvent].
 
+        Raises:
+            RuntimeError: A transaction is in progress on the document.
+
         Returns:
             The subscription that can be used to [unobserve()][pycrdt.Doc.unobserve].
         """
@@ -389,7 +408,7 @@ class Doc(BaseDoc, Generic[T]):
         subdocs: Literal[False] = False,
         max_buffer_size: float = float("inf"),
         async_transactions: bool = False,
-    ) -> MemoryObjectReceiveStream[TransactionEvent]: ...
+    ) -> UnsubscribableStream[TransactionEvent]: ...
 
     @overload
     def events(
@@ -397,7 +416,7 @@ class Doc(BaseDoc, Generic[T]):
         subdocs: Literal[True] = True,
         max_buffer_size: float = float("inf"),
         async_transactions: bool = False,
-    ) -> MemoryObjectReceiveStream[list[SubdocsEvent]]: ...
+    ) -> UnsubscribableStream[list[SubdocsEvent]]: ...
 
     def events(
         self,
@@ -419,6 +438,9 @@ class Doc(BaseDoc, Generic[T]):
                     update: bytes = event.update
                     ...
         ```
+
+        Call `events.unsubscribe()` to stop collecting events and drain the buffer
+        before iteration ends. Closing the receiving stream discards pending events.
 
         Args:
             subdocs: Whether to iterate over the [SubdocsEvent][pycrdt.SubdocsEvent] events
@@ -443,35 +465,47 @@ class Doc(BaseDoc, Generic[T]):
             Union[TransactionEvent, SubdocsEvent]
         ](max_buffer_size=max_buffer_size)
         self._send_streams[subdocs].add(send_stream)
-        return receive_stream
+        return _with_unsubscribe(
+            receive_stream, partial(self._unsubscribe_events, subdocs, send_stream)
+        )
+
+    def _unsubscribe_events(self, subdocs, send_stream):
+        send_streams = self._send_streams[subdocs]
+        if send_stream in send_streams:
+            send_streams.remove(send_stream)
+            send_stream.close()
+            if not send_streams:
+                self.unobserve(self._event_subscription.pop(subdocs))
 
     def _send_event(self, subdocs: bool, event: TransactionEvent | SubdocsEvent):
         to_remove: list[MemoryObjectSendStream[TransactionEvent | SubdocsEvent]] = []
+        would_block: WouldBlock | None = None
         send_streams = self._send_streams[subdocs]
         for send_stream in send_streams:
             try:
                 send_stream.send_nowait(event)
             except BrokenResourceError:
                 to_remove.append(send_stream)
+            except WouldBlock as exc:
+                # a full buffer must not prevent sending the event to the other streams
+                would_block = exc
         for send_stream in to_remove:
-            send_stream.close()
-            send_streams.remove(send_stream)
-        if not send_streams:
-            self.unobserve(self._event_subscription[subdocs])
+            self._unsubscribe_events(subdocs, send_stream)
+        if would_block is not None:
+            raise would_block
 
     async def _async_send_event(self, subdocs: bool, event: TransactionEvent | SubdocsEvent):
         to_remove: list[MemoryObjectSendStream[TransactionEvent | SubdocsEvent]] = []
         send_streams = self._send_streams[subdocs]
-        for send_stream in send_streams:
+        for send_stream in tuple(send_streams):
             try:
-                await send_stream.send(event)
-            except BrokenResourceError:
+                # Keep in-flight sends alive when unsubscribe closes the original stream.
+                async with send_stream.clone() as stream:
+                    await stream.send(event)
+            except (BrokenResourceError, ClosedResourceError):
                 to_remove.append(send_stream)
         for send_stream in to_remove:
-            send_stream.close()
-            send_streams.remove(send_stream)
-        if not send_streams:
-            self.unobserve(self._event_subscription[subdocs])
+            self._unsubscribe_events(subdocs, send_stream)
 
 
 class TypedDoc(Typed):

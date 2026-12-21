@@ -1,7 +1,7 @@
 import pytest
 from anyio import TASK_STATUS_IGNORED, Event, create_task_group
 from anyio.abc import TaskStatus
-from pycrdt import Array, Assoc, Doc, Map, StickyIndex, Text
+from pycrdt import Array, Assoc, Doc, Map, ReadTransaction, StickyIndex, Text
 
 pytestmark = pytest.mark.anyio
 
@@ -107,6 +107,14 @@ def test_prelim():
     assert text.to_py() == hello
 
 
+@pytest.mark.parametrize(
+    "value,exception", [(1, TypeError), ("\ud800", UnicodeEncodeError)], ids=["int", "surrogate"]
+)
+def test_init_unsupported_value(value, exception):
+    with pytest.raises(exception):
+        Text(value)
+
+
 def test_slice():
     doc = Doc()
     doc["text"] = text = Text(hello)
@@ -177,16 +185,53 @@ def test_insert_embed_shared_types():
     assert diff[4] == ("Y", None)
 
 
+@pytest.mark.parametrize(
+    "method,args,exception",
+    [
+        ("insert_embed", (object(),), TypeError),
+        ("insert_embed", ([object()],), TypeError),
+        ("insert_embed", ({"key": object()},), TypeError),
+        ("insert", ("c", {"bold": object()}), TypeError),
+        ("insert", ("c", {"bold": 2**63}), OverflowError),
+        ("insert_embed", ("c", {"bold": object()}), TypeError),
+    ],
+    ids=[
+        "unsupported-embed",
+        "nested-unsupported-in-list-embed",
+        "nested-unsupported-in-dict-embed",
+        "unsupported-attribute",
+        "too-large-int-attribute",
+        "unsupported-embed-attribute",
+    ],
+)
+def test_insert_unsupported_value(method, args, exception):
+    doc = Doc()
+    doc["text"] = text = Text("ab")
+
+    with pytest.raises(exception):
+        getattr(text, method)(1, *args)
+
+    assert text.diff() == [("ab", None)]
+
+
+def test_format_unsupported_value():
+    doc = Doc()
+    doc["text"] = text = Text("ab")
+
+    with pytest.raises(TypeError):
+        text.format(0, 1, {"bold": object()})
+
+    assert text.diff() == [("ab", None)]
+
+
 def test_observe():
     doc = Doc()
     doc["text"] = text = Text()
     event = None
-    txn = None
 
-    def callback(_event, _txn):
-        nonlocal event, text, txn
+    def callback(_event):
+        nonlocal event, text
         event = _event
-        txn = _txn
         with pytest.raises(RuntimeError) as excinfo:
             text += world
         assert (
@@ -197,7 +242,7 @@ def test_observe():
     sub = text.observe(callback)  # noqa: F841
     text += hello
     assert str(event).startswith("""{target: Hello, delta: [{'insert': 'Hello'}], path: [],""")
-    assert event.transaction is txn
+    assert isinstance(event.transaction, ReadTransaction)
 
 
 async def test_iterate_events():
@@ -257,6 +302,21 @@ def test_sticky_index(serialize: str):
     assert str(text1) in (first + second, second + first)
     new_idx = sticky_index.get_index()
     assert text1[new_idx] == "*"
+
+
+def test_sticky_index_in_observer():
+    doc = Doc()
+    text = doc.get("text", type=Text)
+    sticky_indices = []
+
+    def callback(event):
+        sticky_indices.append(text.sticky_index(1, Assoc.AFTER))
+
+    sub = text.observe(callback)  # noqa: F841
+    text += "ab"
+    text.insert(0, "x")
+
+    assert text[sticky_indices[0].get_index()] == "b"
 
 
 def test_sticky_index_transaction():

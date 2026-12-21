@@ -18,6 +18,9 @@ JSON_VALUES = [
     42,
     -7,
     2**53,  # large int (above the JS safe-integer range)
+    -(2**53),
+    2**53 + 1,  # cannot be represented exactly as a float
+    {"large": [2**53, -(2**53), 2**53 + 1]},
     3.14,
     "alice",
     "",
@@ -90,9 +93,14 @@ def test_content_attribute_repr():
     assert "alice" in repr(a)
 
 
-def test_content_attribute_invalid_value():
-    with pytest.raises(TypeError):
-        ContentAttribute("k", object())
+@pytest.mark.parametrize(
+    "value",
+    [object(), [object()], {1: "a"}],
+    ids=["unsupported", "nested-unsupported", "non-str-key"],
+)
+def test_content_attribute_invalid_value(value):
+    with pytest.raises(TypeError, match="attribute value must be JSON-serializable"):
+        ContentAttribute("k", value)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
@@ -219,6 +227,28 @@ def test_encode_decode_multiple_clients_and_attrs():
     m.insert(1, 0, 5, [ContentAttribute("author", "alice"), ContentAttribute("rev", 1)])
     m.insert(2, 10, 3, [ContentAttribute("author", "bob")])
     assert IdMap.decode(m.encode()) == m
+
+
+@pytest.mark.parametrize(
+    "value, encoded",
+    [
+        (3, b"\x7d\x03"),
+        (-3, b"\x7d\x43"),
+        (14.0, b"\x7d\x0e"),
+        (2**31 - 1, b"\x7d\xbf\xff\xff\xff\x0f"),
+        (2**31, b"\x7c\x4f\x00\x00\x00"),
+        (0.5, b"\x7c\x3f\x00\x00\x00"),
+        (-0.0, b"\x7c\x80\x00\x00\x00"),
+    ],
+)
+def test_attribute_numbers_encode_as_lib0(value, encoded):
+    # lib0 Any tags: 125 integer (varint), 124 float32. Yjs writes every whole number
+    # up to 31 bits as an integer, whether it was written as 3 or 3.0.
+    m = IdMap()
+    m.insert(1, 0, 5, [ContentAttribute("n", value)])
+    data = m.encode()
+    assert data.endswith(b"\x01n" + encoded)
+    assert IdMap.decode(data) == m
 
 
 def test_decode_invalid_bytes_raises():

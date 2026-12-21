@@ -7,6 +7,35 @@
 - Return Python `ValueError`/`None` outcomes for malformed or unresolvable sticky indices instead
   of propagating Rust panics.
 
+## 0.14.13
+
+- Stop publishing 32-bit wheels.
+- Fix update stream closure during provider shutdown.
+
+## 0.14.10
+
+- Fix cross-thread cleanup and invalidate borrowed callback views.
+- Drain pending provider updates on normal context exit.
+- Add `Provider.synced` event for initial synchronization.
+
+## 0.14.9
+
+- Update dependencies.
+- Drop Python 3.10 and add Python 3.15.
+
+## 0.14.8
+
+- Bump `yrs` to v0.28.0.
+- Cache node IDs to fix deleted XML children.
+
+## 0.14.6
+
+- Improve XML children iteration performances.
+
+## 0.14.5
+
+- Support undo manager origins.
+
 ## 0.14.4
 
 - Bump `yrs` to v0.27.4.

@@ -1,8 +1,19 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Callable, Generic, Iterable, TypeVar, cast, overload
 
-from ._base import BaseDoc, BaseEvent, BaseType, Sequence, Typed, base_types, event_types
+from ._base import (
+    BaseDoc,
+    BaseEvent,
+    BaseType,
+    Sequence,
+    Typed,
+    base_types,
+    event_types,
+    prepare_item,
+    unpack_item,
+    validate_prelims,
+)
 from ._pycrdt import Array as _Array
 from ._pycrdt import ArrayEvent as _ArrayEvent
 from ._pycrdt import Subscription
@@ -35,14 +46,25 @@ class Array(Sequence, Generic[T]):
         array1 = Array(["foo", 3, array0])
         ```
 
+        The items are copied, so changing the given list afterwards has no effect.
+
         Args:
             init: The list from which to initialize the array.
+
+        Raises:
+            TypeError: An item is not supported.
         """
+        if _integrated is None and init is not None:
+            init = [prepare_item(value) for value in init]
+            validate_prelims(init)
         super().__init__(
             init=init,
             _doc=_doc,
             _integrated=_integrated,
         )
+
+    def _prelim_children(self) -> Iterable[T]:
+        return self._prelim or ()
 
     def _init(self, value: list[T] | None) -> None:
         if value is None:
@@ -57,6 +79,7 @@ class Array(Sequence, Generic[T]):
             if isinstance(value, BaseDoc):
                 # subdoc
                 self.integrated.insert_doc(txn._txn, index, value._doc)
+                self.doc._add_subdoc(value)
             elif isinstance(value, BaseType):
                 # shared type
                 assert txn._txn is not None
@@ -95,7 +118,7 @@ class Array(Sequence, Generic[T]):
 
     def extend(self, value: list[T]) -> None:
         """
-        Extends the array with a list of items.
+        Extends the array with a list of items. If an item cannot be inserted, none is.
 
         Args:
             value: The items that will extend the array.
@@ -199,11 +222,13 @@ class Array(Sequence, Generic[T]):
         Raises:
             RuntimeError: Index must be of type integer.
         """
-        with self.doc.transaction():
+        with self.doc.transaction() as txn:
+            self._forbid_read_transaction(txn)
             if isinstance(key, int):
                 key = self._check_index(key)
-                del self[key]
+                # insert before deleting, so that the item is kept if the value cannot be inserted
                 self[key:key] = [value]
+                del self[key + 1]
             elif isinstance(key, slice):
                 if key.step is not None:
                     raise RuntimeError("Step not supported")
@@ -211,7 +236,10 @@ class Array(Sequence, Generic[T]):
                     raise RuntimeError("Start and stop must be equal")
                 if key.start > len(self) or key.start < 0:
                     raise RuntimeError("Index out of range")
-                for i, v in enumerate(value):
+                # Convert each item as it is yielded, before inserting anything.
+                values = [prepare_item(v) for v in value]
+                validate_prelims(values)
+                for i, v in enumerate(values):
                     self._set(i + key.start, v)
             else:
                 raise RuntimeError("Index must be of type integer")
@@ -239,7 +267,7 @@ class Array(Sequence, Generic[T]):
             key: The index of the item to remove.
 
         Raises:
-            RuntimeError: Array indices must be integers or slices.
+            TypeError: Array indices must be integers or slices.
         """
         with self.doc.transaction() as txn:
             self._forbid_read_transaction(txn)
@@ -255,13 +283,15 @@ class Array(Sequence, Generic[T]):
                     raise RuntimeError("Negative start not supported")
                 else:
                     i = key.start
+                length = len(self)
                 if key.stop is None:
-                    n = len(self) - i
+                    stop = length
                 elif key.stop < 0:
                     raise RuntimeError("Negative stop not supported")
                 else:
-                    n = key.stop - i
-                self.integrated.remove_range(txn._txn, i, n)
+                    stop = min(key.stop, length)
+                if stop > i:
+                    self.integrated.remove_range(txn._txn, i, stop - i)
             else:
                 raise TypeError(
                     f"Array indices must be integers or slices, not {type(key).__name__}"
@@ -281,6 +311,9 @@ class Array(Sequence, Generic[T]):
         assert array[1] == "bar"
         ```
 
+        Raises:
+            TypeError: Array indices must be integers or slices.
+
         Returns:
             The item at the given index.
         """
@@ -289,10 +322,11 @@ class Array(Sequence, Generic[T]):
                 key = self._check_index(key)
                 return self._maybe_as_type_or_doc(self.integrated.get(txn._txn, key))
             elif isinstance(key, slice):
-                i0 = 0 if key.start is None else key.start
-                i1 = len(self) if key.stop is None else key.stop
-                step = 1 if key.step is None else key.step
-                return [self[i] for i in range(i0, i1, step)]
+                return [self[i] for i in range(*key.indices(len(self)))]
+            else:
+                raise TypeError(
+                    f"Array indices must be integers or slices, not {type(key).__name__}"
+                )
 
     def __iter__(self) -> ArrayIterator:
         """
@@ -335,6 +369,13 @@ class Array(Sequence, Generic[T]):
         with self.doc.transaction() as txn:
             return self.integrated.to_json(txn._txn)
 
+    @property
+    def prelim(self) -> list[T] | None:
+        """Return a copy of the initial items, preserving shared type and document references."""
+        if self._prelim is None:
+            return None
+        return [unpack_item(value) for value in self._prelim]
+
     def to_py(self) -> list[T] | None:
         """
         Recursively converts the array's items to Python objects, and
@@ -345,7 +386,7 @@ class Array(Sequence, Generic[T]):
             The array recursively converted to Python objects, or `None`.
         """
         if self._integrated is None:
-            py = self._prelim
+            py = self.prelim
             if py is None:
                 return None
         else:

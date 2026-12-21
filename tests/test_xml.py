@@ -222,6 +222,44 @@ def test_element_with_any_attribute():
     assert len(el.attributes) == 1
 
 
+@pytest.mark.parametrize(
+    "value,exception",
+    [(object(), TypeError), ([object()], TypeError), (2**63, OverflowError)],
+    ids=["unsupported", "nested-unsupported", "too-large-int"],
+)
+def test_element_with_unsupported_attribute(value, exception):
+    doc = Doc()
+    doc["test"] = frag = XmlFragment()
+    el = XmlElement("div")
+    frag.children.append(el)
+
+    with pytest.raises(exception):
+        el.attributes["class"] = value
+
+    assert "class" not in el.attributes
+
+
+@pytest.mark.parametrize(
+    "value,attrs,exception",
+    [
+        (object(), None, TypeError),
+        ([object()], None, TypeError),
+        ("c", {"bold": object()}, TypeError),
+    ],
+    ids=["unsupported-embed", "nested-unsupported-embed", "unsupported-attribute"],
+)
+def test_text_insert_unsupported_embed(value, attrs, exception):
+    doc = Doc()
+    doc["test"] = frag = XmlFragment()
+    text = XmlText("ab")
+    frag.children.append(text)
+
+    with pytest.raises(exception):
+        text.insert_embed(1, value, attrs)
+
+    assert text.diff() == [("ab", None)]
+
+
 def test_element():
     doc = Doc()
 
@@ -318,6 +356,7 @@ def test_observe():
 
     def callback(event):
         nonlocal fragment
+        assert list(fragment.children) == [fragment.children[0], fragment.children[1]]
         with pytest.raises(RuntimeError) as excinfo:
             fragment.children.append("text")
         assert (
@@ -380,3 +419,156 @@ def test_xml_in_map():
     with pytest.raises(TypeError):
         map["testel"] = XmlElement("a")
     assert len(map) == 1
+
+
+@pytest.fixture(params=[False, True], ids=["fragment", "element"])
+def xml_parent(request):
+    doc = Doc()
+    root = XmlFragment()
+    doc["root"] = root
+    if request.param:
+        parent = XmlElement("div")
+        root.children.append(parent)
+        return parent
+    return root
+
+
+def test_children_iteration_empty(xml_parent):
+    assert list(xml_parent.children) == []
+
+
+def test_children_iteration_mixed_and_nested(xml_parent):
+    text = XmlText("before")
+    nested_text = XmlText("inside")
+    element = XmlElement("p", contents=[nested_text])
+    trailing_text = XmlText("after")
+    expected = [text, element, trailing_text]
+    for child in expected:
+        xml_parent.children.append(child)
+
+    assert list(xml_parent.children) == expected
+    assert list(element.children) == [nested_text]
+
+
+def test_children_iteration_skips_deleted_nodes(xml_parent):
+    children = [XmlText(str(index)) for index in range(5)]
+    for child in children:
+        xml_parent.children.append(child)
+    del xml_parent.children[4]
+    del xml_parent.children[2]
+    del xml_parent.children[0]
+
+    assert list(xml_parent.children) == [children[1], children[3]]
+
+
+def test_children_iteration_snapshots_membership(xml_parent):
+    empty_iterator = iter(xml_parent.children)
+    first = XmlText("first")
+    second = XmlElement("p")
+    xml_parent.children.append(first)
+    xml_parent.children.append(second)
+    iterator = iter(xml_parent.children)
+
+    del xml_parent.children[0]
+    third = XmlText("third")
+    xml_parent.children.append(third)
+
+    assert list(empty_iterator) == []
+    assert list(iterator) == [first, second]
+    assert list(xml_parent.children) == [second, third]
+
+
+@pytest.mark.parametrize("children", [[], ["a", "b"]], ids=["empty", "nonempty"])
+def test_children_delete_out_of_range(xml_parent, children):
+    for child in children:
+        xml_parent.children.append(child)
+
+    with pytest.raises(IndexError):
+        del xml_parent.children[len(children)]
+
+    assert [str(child) for child in xml_parent.children] == children
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        slice(None),
+        slice(0, 5),
+        slice(1, 5),
+        slice(2, None),
+        slice(5, None),
+        slice(5, 10),
+        slice(2, 1),
+    ],
+    ids=repr,
+)
+@pytest.mark.parametrize("children", [[], ["a", "b"]], ids=["empty", "nonempty"])
+def test_children_delete_slice_out_of_range(xml_parent, key, children):
+    ref = children.copy()
+    for child in ref:
+        xml_parent.children.append(child)
+
+    del xml_parent.children[key]
+    del ref[key]
+
+    assert [str(child) for child in xml_parent.children] == ref
+
+
+@pytest.mark.parametrize("node_type", [XmlText, XmlElement])
+def test_deleted_child_identity(xml_parent, node_type):
+    node = node_type("content")
+    xml_parent.children.append(node)
+    alias = xml_parent.children[0]
+    original_hash = hash(node)
+    assert alias == node
+    assert hash(alias) == original_hash
+
+    del xml_parent.children[0]
+    for index in range(20):
+        xml_parent.children.append(XmlText(str(index)))
+
+    assert alias == node
+    assert hash(node) == original_hash
+    assert hash(alias) == original_hash
+    assert node != xml_parent.children[0]
+
+
+@pytest.mark.parametrize(
+    "index,get_value,exception",
+    [
+        (0, lambda children: 123, TypeError),
+        (0, lambda children: children[1], ValueError),
+        (2, lambda children: "c", IndexError),
+    ],
+    ids=["unsupported", "integrated", "out-of-range"],
+)
+def test_children_replace_failure(xml_parent, index, get_value, exception):
+    xml_parent.children.append("a")
+    xml_parent.children.append("b")
+    value = get_value(xml_parent.children)
+
+    with pytest.raises(exception):
+        xml_parent.children[index] = value
+
+    assert [str(child) for child in xml_parent.children] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "make_value",
+    [lambda: "c", lambda: XmlText("c"), lambda: XmlElement("p", contents=[XmlText("c")])],
+    ids=["str", "text", "element"],
+)
+def test_children_replace_last(xml_parent, make_value):
+    first = xml_parent.children.append("a")
+    old_last = xml_parent.children.append("b")
+    value = make_value()
+
+    xml_parent.children[1] = value
+
+    assert len(xml_parent.children) == 2
+    assert xml_parent.children[0] == first
+    assert str(xml_parent.children[0]) == "a"
+    assert str(xml_parent.children[1]) == str(value)
+    assert xml_parent.children[1] != old_last
+    if not isinstance(value, str):
+        assert xml_parent.children[1] == value

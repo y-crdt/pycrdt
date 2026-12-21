@@ -8,6 +8,7 @@ mod text;
 mod array;
 mod map;
 mod transaction;
+mod thread_affinity;
 mod sticky_index;
 mod subscription;
 mod type_conversions;
@@ -19,6 +20,7 @@ mod snapshot;
 use crate::doc::Doc;
 use crate::doc::TransactionEvent;
 use crate::doc::SubdocsEvent;
+use crate::doc::SubdocChanges;
 use crate::text::{Text, TextEvent};
 use crate::array::{Array, ArrayEvent};
 use crate::map::{Map, MapEvent};
@@ -29,12 +31,14 @@ use crate::id_map::{AttrRange, ContentAttribute, IdMap};
 use crate::undo::{StackItem, UndoManager, IdSet};
 use crate::update::{get_state, get_update, merge_updates};
 use crate::snapshot::Snapshot;
+use crate::type_conversions::{check_str, PrelimValue};
 
 #[pymodule]
 fn _pycrdt(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Doc>()?;
     m.add_class::<TransactionEvent>()?;
     m.add_class::<SubdocsEvent>()?;
+    m.add_class::<SubdocChanges>()?;
     m.add_class::<Text>()?;
     m.add_class::<TextEvent>()?;
     m.add_class::<Array>()?;
@@ -60,5 +64,7 @@ fn _pycrdt(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_updates, m)?)?;
     m.add_function(wrap_pyfunction!(decode_sticky_index, m)?)?;
     m.add_function(wrap_pyfunction!(get_sticky_index_from_json_string, m)?)?;
+    m.add_class::<PrelimValue>()?;
+    m.add_function(wrap_pyfunction!(check_str, m)?)?;
     Ok(())
 }

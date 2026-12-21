@@ -3,10 +3,11 @@ use std::pin::pin;
 use std::task::{Context, Poll};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use pyo3::prelude::*;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::types::{PyList, PyBytes};
-use yrs::IdSet as _IdSet;
+use yrs::{Doc as _Doc, IdSet as _IdSet, Transact};
 use yrs::undo::{
     Options,
     StackItem as _StackItem,
@@ -21,7 +22,7 @@ use crate::array::Array;
 use crate::map::Map;
 use crate::xml::XmlFragment;
 
-#[pyclass(skip_from_py_object)]
+#[pyclass]
 #[derive(Clone)]
 pub struct IdSet {
     id_set: _IdSet,
@@ -73,17 +74,30 @@ impl IdSet {
 
 struct PythonClock {
     timestamp: Py<PyAny>,
+    last_timestamp: AtomicU64,
 }
 
 impl Clock for PythonClock {
     fn now(&self) -> Timestamp {
         Python::attach(|py| {
-            self.timestamp.call0(py).expect("Error getting timestamp").extract(py).expect("Could not convert timestamp to int")
+            // A previous observer can leave an exception pending until commit returns.
+            let pending = PyErr::take(py);
+            let result = self.timestamp.call0(py).and_then(|value| value.extract(py));
+            if let Some(err) = pending {
+                err.restore(py);
+            }
+            match result {
+                Ok(value) => {
+                    self.last_timestamp.store(value, Ordering::Relaxed);
+                    value
+                }
+                Err(_) => self.last_timestamp.load(Ordering::Relaxed),
+            }
         })
     }
 }
 
-#[pyclass(unsendable)]
+#[pyclass]
 pub struct UndoManager {
     undo_manager: _UndoManager<PyMeta>,
 }
@@ -107,7 +121,10 @@ impl UndoManager {
             capture_timeout_millis,
             tracked_origins: HashSet::new(),
             capture_transaction: None,
-            timestamp: Arc::new(PythonClock {timestamp}),
+            timestamp: Arc::new(PythonClock {
+                timestamp,
+                last_timestamp: AtomicU64::new(0),
+            }),
             init_undo_stack,
             init_redo_stack,
         };
@@ -115,20 +132,36 @@ impl UndoManager {
         UndoManager { undo_manager }
     }
 
-    pub fn expand_scope_text(&mut self, doc: &Doc, scope: &Text) {
+    pub fn expand_scope_text(&mut self, doc: &Doc, scope: &Text) -> PyResult<()> {
+        self.check_scope_doc(&doc.doc)?;
         self.undo_manager.expand_scope(&doc.doc, &scope.text);
+        Ok(())
     }
 
-    pub fn expand_scope_array(&mut self, doc: &Doc, scope: &Array) {
+    pub fn expand_scope_array(&mut self, doc: &Doc, scope: &Array) -> PyResult<()> {
+        self.check_scope_doc(&doc.doc)?;
         self.undo_manager.expand_scope(&doc.doc, &scope.array);
+        Ok(())
     }
 
-    pub fn expand_scope_map(&mut self, doc: &Doc, scope: &Map) {
+    pub fn expand_scope_map(&mut self, doc: &Doc, scope: &Map) -> PyResult<()> {
+        self.check_scope_doc(&doc.doc)?;
         self.undo_manager.expand_scope(&doc.doc, &scope.map);
+        Ok(())
     }
 
-    pub fn expand_scope_xmlfragment(&mut self, doc: &Doc, scope: &XmlFragment) {
+    pub fn expand_scope_xmlfragment(&mut self, doc: &Doc, scope: &XmlFragment) -> PyResult<()> {
+        self.check_scope_doc(&doc.doc)?;
         self.undo_manager.expand_scope(&doc.doc, &scope.fragment);
+        Ok(())
+    }
+
+    pub fn origin(&self) -> i128 {
+        let origin = self.undo_manager.as_origin();
+        let data = origin.as_ref();
+        let mut bytes = [0; 16];
+        bytes[16 - data.len()..].copy_from_slice(data);
+        i128::from_be_bytes(bytes)
     }
 
     pub fn include_origin(&mut self, origin: i128) {
@@ -144,6 +177,9 @@ impl UndoManager {
     }
 
     pub fn undo(&mut self)  -> PyResult<bool> {
+        if self.undo_manager.can_undo() {
+            self.check_docs()?;
+        }
         let future = pin!(self.undo_manager.undo());
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -158,6 +194,9 @@ impl UndoManager {
     }
 
     pub fn redo(&mut self)  -> PyResult<bool> {
+        if self.undo_manager.can_redo() {
+            self.check_docs()?;
+        }
         let future = pin!(self.undo_manager.redo());
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -167,8 +206,18 @@ impl UndoManager {
         }
     }
 
-    pub fn clear_all(&mut self)  -> () {
+    pub fn clear_all(&mut self) -> PyResult<()> {
+        // Yrs reads the documents to clear the stack items, which blocks forever
+        // if a transaction is in progress.
+        if self.undo_manager.can_undo() || self.undo_manager.can_redo() {
+            self.check_docs()?;
+        }
         self.undo_manager.clear_all();
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.undo_manager.reset();
     }
 
     pub fn undo_stack<'py>(&mut self, py: Python<'py>) -> Bound<'py, PyList> {
@@ -185,6 +234,30 @@ impl UndoManager {
         });
         let res = PyList::new(py, elements);
         res.unwrap()
+    }
+}
+
+impl UndoManager {
+    // Yrs observes a document the first time one of its shared types is added to the scope,
+    // which panics if a transaction is in progress.
+    fn check_scope_doc(&self, doc: &_Doc) -> PyResult<()> {
+        if !self.undo_manager.docs().any(|d| d.guid() == doc.guid()) {
+            if doc.try_transact_mut().is_err() {
+                return Err(PyRuntimeError::new_err("Cannot acquire transaction"));
+            }
+        }
+        Ok(())
+    }
+
+    // Yrs pops the stack item before acquiring a transaction, so the item would be lost
+    // if the transaction could not be acquired.
+    fn check_docs(&self) -> PyResult<()> {
+        for doc in self.undo_manager.docs() {
+            if doc.try_transact_mut().is_err() {
+                return Err(PyRuntimeError::new_err("Cannot acquire transaction"));
+            }
+        }
+        Ok(())
     }
 }
 

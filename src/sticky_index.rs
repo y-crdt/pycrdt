@@ -39,7 +39,7 @@ where
     }
 }
 
-#[pyclass(unsendable)]
+#[pyclass]
 pub struct StickyIndex {
     sticky_index: _StickyIndex,
 }
@@ -90,7 +90,7 @@ impl StickyIndex {
 #[pymethods]
 impl StickyIndex {
     pub fn get_offset(&self, txn: &mut Transaction) -> PyResult<Option<u32>> {
-        let mut transaction = txn.transaction();
+        let mut transaction = txn.transaction()?;
         let transaction = transaction
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("No current transaction"))?;
@@ -105,7 +105,7 @@ impl StickyIndex {
         txn: &mut Transaction,
         sequence: &Bound<'_, PyAny>,
     ) -> PyResult<Option<u32>> {
-        let mut transaction = txn.transaction();
+        let mut transaction = txn.transaction()?;
         let transaction = transaction
             .as_mut()
             .ok_or_else(|| PyRuntimeError::new_err("No current transaction"))?;

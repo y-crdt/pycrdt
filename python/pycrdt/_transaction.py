@@ -1,22 +1,20 @@
 from __future__ import annotations
 
-import sys
+from contextvars import ContextVar
 from functools import partial
 from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from anyio import create_task_group, to_thread
 
 from ._pycrdt import Transaction as _Transaction
 
-if sys.version_info >= (3, 11):
-    from typing import Self
-else:  # pragma: nocover
-    from exceptiongroup import ExceptionGroup
-    from typing_extensions import Self
-
 if TYPE_CHECKING:
+    from ._base import BaseDoc
     from ._doc import Doc
+
+
+_callback_exceptions: ContextVar[list[BaseException]] = ContextVar("callback_exceptions")
 
 
 class Transaction:
@@ -32,6 +30,7 @@ class Transaction:
     _doc: Doc
     _txn: _Transaction | None
     _leases: int
+    _origin: Any
     _origin_hash: int | None
     _timeout: float
 
@@ -46,11 +45,11 @@ class Transaction:
         self._doc = doc
         self._txn = _txn
         self._leases = 0
+        self._origin = origin
         if origin is None:
             self._origin_hash = None
         else:
             self._origin_hash = hash_origin(origin)
-            doc._origins[self._origin_hash] = origin
         self._timeout = -1 if timeout is None else timeout
 
     def __enter__(self, _acquire_transaction: bool = True) -> Self:
@@ -64,6 +63,9 @@ class Transaction:
                 raise TimeoutError("Could not acquire transaction")
             if self._origin_hash is not None:
                 self._txn = self._doc._doc.create_transaction_with_origin(self._origin_hash)
+                # register the origin only while the transaction is in progress, because
+                # other transactions with the same origin may be waiting for it to finish
+                self._doc._origins[self._origin_hash] = self._origin
             else:
                 self._txn = self._doc._doc.create_transaction()
         self._doc._txn = self
@@ -80,22 +82,41 @@ class Transaction:
         # since nested transactions reuse the root transaction
         if self._leases == 0:
             assert self._txn is not None
+            read_only = isinstance(self, ReadTransaction)
             try:
-                if not isinstance(self, ReadTransaction):
-                    self._txn.commit()
-                    origin_hash = self._txn.origin()
-                    if origin_hash is not None:
-                        del self._doc._origins[origin_hash]
-                    if self._doc._allow_multithreading:
-                        self._doc._txn_lock.release()
-                    if self._doc._exceptions:
-                        exceptions = tuple(self._doc._exceptions)
-                        self._doc._exceptions.clear()
-                        raise ExceptionGroup("Observer callback error", exceptions)
+                if not read_only:
+                    try:
+                        token = _callback_exceptions.set(self._doc._exceptions)
+                        try:
+                            self._txn.commit()
+                        finally:
+                            _callback_exceptions.reset(token)
+                            # Drain errors before releasing the transaction, even
+                            # when commit propagates an uncaught callback error.
+                            exceptions = tuple(self._doc._exceptions)
+                            self._doc._exceptions.clear()
+                    finally:
+                        # unregister the origin even if an observer callback raised
+                        # an exception that is not caught (e.g. KeyboardInterrupt)
+                        origin_hash = self._txn.origin()
+                        if origin_hash is not None:
+                            del self._doc._origins[origin_hash]
+                    if exceptions:
+                        raise BaseExceptionGroup("Observer callback error", exceptions)
             finally:
-                self._txn.drop()
-                self._txn = None
-                self._doc._txn = None
+                evicted: list[BaseDoc] = []
+                try:
+                    self._txn.drop()
+                    self._txn = None
+                    self._doc._txn = None
+                    if not read_only:
+                        # before another thread can access the subdocuments
+                        self._doc._forget_removed_subdocs(evicted)
+                finally:
+                    if not read_only and self._doc._allow_multithreading:
+                        self._doc._txn_lock.release()
+                    # Weakref callbacks and finalizers can open another transaction.
+                    evicted.clear()
 
     async def __aenter__(self, _acquire_transaction: bool = True) -> Self:
         if self._leases == 0:
@@ -110,13 +131,29 @@ class Transaction:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
-        self.__exit__(exc_type, exc_val, exc_tb)
+        try:
+            self.__exit__(exc_type, exc_val, exc_tb)
+        except BaseException:
+            if self._leases == 0:
+                # exit the task group even if exiting the transaction failed,
+                # e.g. because of observer callback errors
+                await self._exit_task_group(exc_type, exc_val, exc_tb)
+            raise
         if self._leases == 0:
-            assert self._doc._task_group is not None
-            res = await self._doc._task_group.__aexit__(exc_type, exc_val, exc_tb)
-            self._doc._task_group = None
-            return res
+            return await self._exit_task_group(exc_type, exc_val, exc_tb)
         return None
+
+    async def _exit_task_group(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        assert self._doc._task_group is not None
+        try:
+            return await self._doc._task_group.__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._doc._task_group = None
 
     @property
     def origin(self) -> Any:
@@ -133,7 +170,7 @@ class Transaction:
         if origin_hash is None:
             return None
 
-        return self._doc._origins[origin_hash]
+        return self._doc._origins.get(origin_hash, origin_hash)
 
 
 class NewTransaction(Transaction):
@@ -166,15 +203,17 @@ class NewTransaction(Transaction):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
-        res = await super().__aexit__(exc_type, exc_val, exc_tb)
-        if not self._doc._allow_multithreading:
-            self._doc._txn_async_lock.release()
-        return res
+        try:
+            return await super().__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            if not self._doc._allow_multithreading:
+                self._doc._txn_async_lock.release()
 
 
 class ReadTransaction(Transaction):
     """
     A read-only transaction that cannot be used to mutate a document.
+    It is only usable during the observer callback that created it.
     """
 
 

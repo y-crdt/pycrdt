@@ -279,6 +279,9 @@ array0_subscription_id = array0.observe_deep(handle_deep_changes)
 
 Unregistering the callback is done with the same `unobserve` method.
 
+Observers remain registered until you call `unobserve(subscription)` or the document is
+garbage-collected.
+
 When working in an asynchronous environment, one can iterate over the shared data events, instead of registering a callback:
 
 ```py
@@ -336,8 +339,7 @@ doc = Doc()
 text = doc.get("text", type=Text)
 text += "Hello"
 
-undo_manager = UndoManager(doc=doc)
-undo_manager.expand_scope(text)
+undo_manager = UndoManager(scopes=[text])
 
 text += ", World!"
 print(str(text))

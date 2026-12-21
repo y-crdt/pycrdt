@@ -1,10 +1,12 @@
+use crate::thread_affinity::CallbackLifetime;
 use pyo3::prelude::*;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyAny, PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyIterator, PyList, PyInt, PyString, PyTuple};
 use serde_json::Value;
 use yrs::types::{Attrs, Change, EntryChange, Delta, Events, Path, PathSegment};
-use yrs::{Any, Out, TransactionMut, XmlOut};
+use yrs::{Any, Number, Out, TransactionMut, XmlOut};
 use std::collections::{VecDeque, HashMap};
 use std::sync::Arc;
 use crate::text::{Text, TextEvent};
@@ -191,8 +193,14 @@ impl ToPython for Any {
         match self {
             Any::Null | Any::Undefined => py.None().into_bound(py),
             Any::Bool(v) => PyBool::new(py, v).into_bound_py_any(py).unwrap(),
-            Any::Number(v) => PyFloat::new(py, v).into_bound_py_any(py).unwrap(),
-            Any::BigInt(v) => v.into_pyobject(py).unwrap().into_bound_py_any(py).unwrap(),
+            Any::Number(Number::Float(v)) => PyFloat::new(py, v).into_bound_py_any(py).unwrap(),
+            Any::Number(Number::Int(v)) => {
+                if (Number::I64_MIN_SAFE_INTEGER..=Number::I64_MAX_SAFE_INTEGER).contains(&v) {
+                    PyFloat::new(py, v as f64).into_bound_py_any(py).unwrap()
+                } else {
+                    v.into_pyobject(py).unwrap().into_bound_py_any(py).unwrap()
+                }
+            },
             Any::String(v) => v.into_pyobject(py).unwrap().into_bound_py_any(py).unwrap(),
             Any::Buffer(v) => PyByteArray::new(py, v.as_ref()).into_bound_py_any(py).unwrap(),
             Any::Array(v) => {
@@ -215,68 +223,115 @@ impl ToPython for Any {
     }
 }
 
-pub fn py_to_any<'py>(value: &Bound<'py, PyAny>) -> Any {
+pub fn py_to_any<'py>(value: &Bound<'py, PyAny>) -> PyResult<Any> {
     if value.is_none() {
-        Any::Null
+        Ok(Any::Null)
     } else if value.is_instance_of::<PyBytes>() {
-        let v: &[u8] = value.extract().unwrap();
-        Any::Buffer(v.into())
+        let v: &[u8] = value.extract()?;
+        Ok(Any::Buffer(v.into()))
+    } else if let Ok(v) = value.cast::<PyByteArray>() {
+        // binary values are read back as bytearray
+        Ok(Any::Buffer(with_critical_section(&v, || {
+            // SAFETY: like in PyByteArray::to_vec, copying the bytes doesn't call Python
+            unsafe { v.as_bytes() }.into()
+        })))
     } else if value.is_instance_of::<PyString>() {
-        let v: &str = value.extract().unwrap();
-        Any::String(v.into())
+        let v: &str = value.extract()?;
+        Ok(Any::String(v.into()))
     } else if value.is_instance_of::<PyBool>() {
-        let v: bool = value.extract().unwrap();
-        Any::Bool(v)
+        let v: bool = value.extract()?;
+        Ok(Any::Bool(v))
     } else if value.is_instance_of::<PyInt>() {
-        const MAX_JS_NUMBER: i64 = 2_i64.pow(53) - 1;
-        let v: i64 = value.extract().unwrap();
-        if v.abs() > MAX_JS_NUMBER {
-            Any::BigInt(v)
-        } else {
-            Any::Number(v as f64)
-        }
+        let v: i64 = value.extract()?;
+        Ok(Any::Number(Number::Int(v)))
     } else if value.is_instance_of::<PyFloat>() {
-        let v: f64 = value.extract().unwrap();
-        Any::Number(v)
+        // Yjs has one number type: a whole number is an integer to lib0 however it was
+        // written, and yrs encodes `Number::Int` the way lib0 does (a varint up to 31 bits).
+        let v: f64 = value.extract()?;
+        // An integer cannot retain the sign of negative zero.
+        let number = if v == 0.0 && v.is_sign_negative() {
+            Number::Float(v)
+        } else {
+            Number::try_i64(v)
+        };
+        Ok(Any::Number(number))
     } else if let Ok(v) = value.cast::<PyList>() {
         let mut items = Vec::new();
         for i in v.iter() {
-            let a = py_to_any(&i);
+            let a = py_to_any(&i)?;
             items.push(a);
         }
-        Any::Array(items.into())
+        Ok(Any::Array(items.into()))
     } else if let Ok(v) = value.cast::<PyTuple>() {
         let mut items = Vec::new();
         for i in v.iter() {
-            let a = py_to_any(&i);
+            let a = py_to_any(&i)?;
             items.push(a);
         }
-        Any::Array(items.into())
+        Ok(Any::Array(items.into()))
     } else if let Ok(val) = value.cast::<PyDict>() {
         let mut items: HashMap<String, Any> = HashMap::new();
         for (k, v) in val.iter() {
-            let k = k.cast::<PyString>().unwrap().to_str().unwrap().to_string();
-            let v = py_to_any(&v);
+            let k = k.cast::<PyString>()?.to_str()?.to_string();
+            let v = py_to_any(&v)?;
             items.insert(k, v);
         }
-        Any::Map(items.into())
+        Ok(Any::Map(items.into()))
     } else {
-        Any::Undefined
+        Err(PyTypeError::new_err("Type not supported"))
     }
 }
+
+/// A plain value converted before the first mutation in a batch.
+#[pyclass(frozen, module = "pycrdt._pycrdt")]
+pub struct PrelimValue(Any);
+
+#[pymethods]
+impl PrelimValue {
+    #[new]
+    fn new(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        py_to_any(value).map(Self)
+    }
+
+    fn to_py<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        self.0.clone().into_py(py)
+    }
+}
+
+pub fn value_for_insert(value: &Bound<'_, PyAny>) -> PyResult<Any> {
+    if let Ok(prelim) = value.cast::<PrelimValue>() {
+        // Yrs shares the contents of strings, buffers, arrays and maps through Arc.
+        Ok(prelim.get().0.clone())
+    } else {
+        // Single assignments can convert directly without preparing a batch.
+        py_to_any(value)
+    }
+}
+
+/// Raise the error that extracting a string, e.g. a map key, would raise.
+#[pyfunction]
+pub fn check_str(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    value.extract::<&str>().map(|_| ())
+}
+
+const JSON_TYPE_ERROR: &str =
+    "attribute value must be JSON-serializable (None, bool, int, float, str, list, tuple, or dict)";
 
 /// Convert a Python object into a JSON-compatible [`Any`], used for `IdMap` attribute values
 /// (see [`crate::id_map`]).
 ///
 /// This reuses [`py_to_any`] for the Python->Any traversal, so attribute values follow the same
 /// JS-number semantics as every other pycrdt value (small ints become `Any::Number`), and then
-/// rejects anything with no JSON representation: `bytes` (-> `Any::Buffer`), non-finite floats
-/// (`NaN`/`inf`), and unsupported types (-> `Any::Undefined`).
-///
-/// Note: a `dict` with non-string keys panics inside `py_to_any` before this validation runs (the
-/// same as for any other pycrdt value), surfacing as a `PanicException` rather than a `TypeError`.
+/// rejects anything with no JSON representation: `bytes` (-> `Any::Buffer`) and non-finite floats
+/// (`NaN`/`inf`). Unsupported types and `dict`s with non-string keys are rejected by `py_to_any`.
 pub(crate) fn py_to_json_any(value: &Bound<'_, PyAny>) -> PyResult<Any> {
-    let any = py_to_any(value);
+    let any = py_to_any(value).map_err(|err| {
+        if err.is_instance_of::<PyTypeError>(value.py()) {
+            PyTypeError::new_err(JSON_TYPE_ERROR)
+        } else {
+            err
+        }
+    })?;
     ensure_json_compatible(&any)?;
     Ok(any)
 }
@@ -284,17 +339,15 @@ pub(crate) fn py_to_json_any(value: &Bound<'_, PyAny>) -> PyResult<Any> {
 /// Reject `Any` values that have no JSON representation.
 fn ensure_json_compatible(any: &Any) -> PyResult<()> {
     match any {
-        Any::Null | Any::Bool(_) | Any::BigInt(_) | Any::String(_) => Ok(()),
-        Any::Number(n) if n.is_finite() => Ok(()),
+        Any::Null | Any::Bool(_) | Any::Number(Number::Int(_)) | Any::String(_) => Ok(()),
+        Any::Number(Number::Float(n)) if n.is_finite() => Ok(()),
         Any::Number(_) => Err(PyValueError::new_err(
             "NaN and infinity cannot be used as attribute values",
         )),
         Any::Buffer(_) => Err(PyTypeError::new_err(
             "bytes cannot be used as a JSON attribute value",
         )),
-        Any::Undefined => Err(PyTypeError::new_err(
-            "attribute value must be JSON-serializable (None, bool, int, float, str, list, tuple, or dict)",
-        )),
+        Any::Undefined => Err(PyTypeError::new_err(JSON_TYPE_ERROR)),
         Any::Array(items) => {
             for item in items.iter() {
                 ensure_json_compatible(item)?;
@@ -318,32 +371,72 @@ pub(crate) fn any_to_value(any: &Any) -> Value {
     match any {
         Any::Null | Any::Undefined | Any::Buffer(_) => Value::Null,
         Any::Bool(b) => Value::Bool(*b),
-        Any::Number(n) => serde_json::Number::from_f64(*n)
+        Any::Number(Number::Int(i)) => Value::Number((*i).into()),
+        // A whole float is a JSON integer too. It then has the same canonical JSON as the
+        // integer, also after yrs encoded a large integer as a float, and yrs encodes it the
+        // way lib0 does (a varint up to 31 bits). An integer cannot retain the sign of
+        // negative zero.
+        Any::Number(Number::Float(f))
+            if f.fract() == 0.0
+                && *f >= i64::MIN as f64
+                && *f < -(i64::MIN as f64)
+                && !(*f == 0.0 && f.is_sign_negative()) =>
+        {
+            Value::Number((*f as i64).into())
+        },
+        Any::Number(Number::Float(f)) => serde_json::Number::from_f64(*f)
             .map(Value::Number)
             .unwrap_or(Value::Null),
-        Any::BigInt(i) => Value::Number((*i).into()),
         Any::String(s) => Value::String(s.to_string()),
         Any::Array(items) => Value::Array(items.iter().map(any_to_value).collect()),
         Any::Map(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), any_to_value(v))).collect()),
     }
 }
 
-/// Parse a [`serde_json::Value`] into an [`Any`], applying the same JS-number normalization as the
-/// rest of pycrdt (small integers become `Any::Number`).
+/// Parse a [`serde_json::Value`] into an [`Any`]. Python number normalization is
+/// applied by [`ToPython`] when the value is read.
 pub(crate) fn value_to_any(value: &Value) -> Any {
     Any::from_json(&value.to_string()).expect("serde_json::Value renders to valid JSON for Any")
 }
 
-pub(crate) fn events_into_py<'py>(py: Python<'py>, txn: &TransactionMut, events: &Events) -> Bound<'py, PyList> {
+pub(crate) fn events_into_py<'py>(
+    py: Python<'py>,
+    txn: &TransactionMut,
+    events: &Events,
+    lifetime: CallbackLifetime,
+) -> Bound<'py, PyList> {
     let py_events = events.iter().map(|event| match event {
-        yrs::types::Event::Text(e_txt) => Py::new(py, TextEvent::new(e_txt, txn)).unwrap().into_bound_py_any(py).unwrap(),
-        yrs::types::Event::Array(e_arr) => Py::new(py, ArrayEvent::new(e_arr, txn)).unwrap().into_bound_py_any(py).unwrap(),
-        yrs::types::Event::Map(e_map) => Py::new(py, MapEvent::new(e_map, txn)).unwrap().into_bound_py_any(py).unwrap(),
+        yrs::types::Event::Text(e_txt) => Py::new(py, TextEvent::new(e_txt, txn, lifetime.clone()))
+            .unwrap()
+            .into_bound_py_any(py)
+            .unwrap(),
+        yrs::types::Event::Array(e_arr) => {
+            Py::new(py, ArrayEvent::new(e_arr, txn, lifetime.clone()))
+                .unwrap()
+                .into_bound_py_any(py)
+                .unwrap()
+        }
+        yrs::types::Event::Map(e_map) => Py::new(py, MapEvent::new(e_map, txn, lifetime.clone()))
+            .unwrap()
+            .into_bound_py_any(py)
+            .unwrap(),
         yrs::types::Event::XmlFragment(e_xml) => unsafe {
-            Py::new(py, XmlEvent::from_xml_event(e_xml, txn, py)).unwrap().into_bound_py_any(py).unwrap()
+            Py::new(
+                py,
+                XmlEvent::from_xml_event(e_xml, txn, py, lifetime.clone()),
+            )
+            .unwrap()
+            .into_bound_py_any(py)
+            .unwrap()
         },
         yrs::types::Event::XmlText(e_xml) => unsafe {
-            Py::new(py, XmlEvent::from_xml_text_event(e_xml, txn, py)).unwrap().into_bound_py_any(py).unwrap()
+            Py::new(
+                py,
+                XmlEvent::from_xml_text_event(e_xml, txn, py, lifetime.clone()),
+            )
+            .unwrap()
+            .into_bound_py_any(py)
+            .unwrap()
         },
     });
     PyList::new(py, py_events).unwrap()
@@ -355,7 +448,7 @@ pub(crate) fn py_to_attrs<'py>(
 ) -> PyResult<Attrs> {
     pyobj.map(|res| res.and_then(|item| {
         let key = item.get_item(0)?.extract::<Bound<PyString>>()?;
-        let value = item.get_item(1).map(|v| py_to_any(&v))?;
+        let value = py_to_any(&item.get_item(1)?)?;
         Ok((Arc::from(key.to_str()?), value))
     })).collect::<PyResult<Attrs>>()
 }

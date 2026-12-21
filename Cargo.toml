@@ -1,6 +1,6 @@
 [package]
 name = "pycrdt"
-version = "0.14.4"
+version = "0.14.13"
 edition = "2024"
 
 [lib]
@@ -10,6 +10,6 @@ crate-type = ["cdylib"]
 [dependencies]
 futures-task = "0.3.34"
 serde = "1.0.229"
-serde_json = "1.0.151"
-yrs = "0.27.4"
-pyo3 = "0.29.2"
+serde_json = "1.0.154"
+yrs = { version = "0.28.2", features = ["sync"] }
+pyo3 = "0.30.1"
