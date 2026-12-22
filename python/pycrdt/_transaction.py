@@ -156,6 +156,11 @@ class Transaction:
             self._doc._task_group = None
 
     @property
+    def doc(self) -> Doc:
+        """The document this transaction belongs to."""
+        return self._doc
+
+    @property
     def origin(self) -> Any:
         """
         The origin of the transaction.
